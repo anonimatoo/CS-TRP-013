@@ -16,7 +16,6 @@ try {
   await page.goto(app.origin);
   await page.getByRole('heading', { name: 'PC Gamer' }).waitFor();
   assert.equal(await page.locator('.product-card img').evaluate(img => img.complete && img.naturalWidth > 0), true);
-  await page.getByLabel('Nome completo').fill('Comprador Teste');
   await page.getByRole('button', { name: /CONECTAR CHAVE SK/ }).click();
   const modal = page.getByRole('dialog');
   const passwordInput = modal.getByLabel('Senha administrativa');
@@ -61,24 +60,17 @@ try {
   await debitDiagnostics.getByText('Token emitido', { exact: true }).waitFor();
   await debitDiagnostics.getByText('Requer confirmação com o provedor', { exact: true }).waitFor();
   await debitDiagnostics.getByText('A amostra não contém operações de débito identificáveis.', { exact: true }).waitFor();
-  async function configureCards() {
-    await modal.getByLabel('Chave pública (PK) da conta').fill('pk_test_fixture123');
-    await modal.getByRole('button', { name: 'Salvar modalidades' }).click();
-    await modal.getByText('Configurações de cartão salvas.').waitFor();
-    await modal.getByRole('button', { name: 'ATIVAR GATEWAY', exact: true }).click();
-    await modal.getByRole('checkbox', { name: /Confirmei que a conta/ }).check();
-    await modal.getByRole('button', { name: 'Confirmar', exact: true }).click();
-    await modal.getByText('Conectado e ativado').waitFor();
-  }
-  await configureCards();
+  await modal.getByRole('button', { name: 'ATIVAR GATEWAY', exact: true }).click();
+  await modal.getByRole('checkbox', { name: /Confirmei que a conta/ }).check();
+  await modal.getByRole('button', { name: 'Confirmar', exact: true }).click();
+  await modal.getByText('Conectado e ativado').waitFor();
   await secretField.fill(wrongKey);
   await modal.getByRole('button', { name: 'SUBSTITUIR CHAVE SK' }).click();
-  await modal.getByRole('alert').getByText(/recusou a autenticação/).waitFor();
+  await modal.getByRole('alert').getByText(/credencial é inválida/).waitFor();
   await modal.getByText('Conectado e ativado').waitFor();
   await secretField.fill(secondKey);
   await modal.getByRole('button', { name: 'SUBSTITUIR CHAVE SK' }).click();
   await modal.getByText(/Chave substituída/).waitFor();
-  await configureCards();
   await modal.getByRole('button', { name: 'Abrir configuração comercial', exact: true }).click();
   await modal.getByLabel('Valor da venda').fill('2.999,99');
   await modal.getByLabel('Máximo de parcelas').fill('6');
@@ -86,55 +78,22 @@ try {
   await modal.getByRole('button', { name: 'SALVAR CONFIGURAÇÃO' }).click();
   await modal.getByText('Configuração comercial salva.').waitFor();
   await modal.getByRole('button', { name: 'FECHAR', exact: true }).click();
-  assert.equal(await page.getByLabel('Nome completo').inputValue(), 'COMPRADOR TESTE');
-
-  async function fillBuyer() {
-    await page.getByLabel('Nome completo').fill('Comprador Teste');
-    await page.getByLabel('CPF').fill('52998224725');
-    await page.getByLabel('E-mail').fill('comprador@example.com');
-    await page.getByLabel('Celular com DDD').fill('11900000000');
-    await page.getByLabel('CEP').fill('01001000');
-    await page.getByText('Endereço consultado. Confira os dados.').waitFor();
-    assert.equal(await page.getByLabel('Rua', { exact: false }).inputValue(), 'Praça da Sé');
-    await page.getByPlaceholder('Nº').fill('1');
-  }
-  await fillBuyer();
-
-  let token = 'token_approved';
-  const sdkStatus = 'Y';
-  await page.route('https://api.pagar.me/core/v5/tokens?*', route => route.fulfill({
-    json: { id: token }, headers: { 'Access-Control-Allow-Origin': '*' }
-  }));
-  await page.route('https://3ds-nx-js.stone.com.br/test/v2/3ds2.min.js', route => route.fulfill({
-    contentType: 'text/javascript',
-    body: 'window.TDS = { init: async () => [{ trans_status: ' + JSON.stringify(sdkStatus) +
-      ', tds_server_trans_id: "baa4cf29-7389-4db9-bf87-c16d1647fed8" }] }'
-  }));
-  async function fillCard() {
-    await page.getByLabel('Número do cartão').fill('4000100511112003');
-    await page.getByLabel('Nome impresso no cartão').fill('COMPRADOR TESTE');
-    await page.getByLabel('Mês (MM)').fill('12');
-    await page.getByLabel('Ano (AAAA)').fill(String(new Date().getFullYear() + 2));
-    await page.getByLabel('Código de segurança do cartão (CVV)').fill('123');
-  }
+  assert.equal(await page.getByLabel('Número do cartão').count(), 0);
+  assert.equal(await page.getByLabel(/CVV/).count(), 0);
   const finalizePayment = page.getByRole('button', { name: 'FINALIZAR PAGAMENTO' });
   await page.getByLabel('Parcelamento').selectOption('3');
-  await fillCard();
-  await finalizePayment.click();
-  await page.getByText('Pagamento aprovado', { exact: true }).waitFor();
-  assert.equal(app.remote.linkPosts, 0);
-  assert.equal(app.remote.calls.find(call => call.method === 'POST' && call.route === '/orders').body.payments[0].credit_card.installments, 3);
-  assert.ok(!ownRequests.some(body => body.includes('4000100511112003') || body.includes('"cvv"') || body.includes('"holder_name"')));
+  await finalizePayment.dblclick();
+  const continuePayment = page.getByRole('link', { name: 'CONTINUAR NA PAGAR.ME' });
+  await continuePayment.waitFor();
+  assert.match(await continuePayment.getAttribute('href'), /^https:\/\/payment-link\.pagar\.me\//);
+  assert.equal(app.remote.linkPosts, 1);
+  const purchase = app.remote.calls.find(call => call.method === 'POST' && call.route === '/paymentlinks');
+  assert.equal(purchase.body.payment_settings.credit_card_settings.installments[0].number, 3);
+  assert.deepEqual(Object.keys(JSON.parse(ownRequests.find(body => body.includes(purchase.idempotency)))).sort(),
+    ['gatewayVersion', 'id', 'installments', 'merchantId', 'version']);
+  app.remote.complete(purchase.idempotency);
   await page.reload();
   await page.getByText('Pagamento aprovado', { exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Nova compra' }).click();
-  await fillBuyer();
-  assert.equal(await page.getByRole('radio', { name: 'Cartão de débito' }).count(), 0);
-  await fillCard();
-  token = 'token_declined';
-  await finalizePayment.click();
-  await page.getByText('Pagamento recusado', { exact: true }).waitFor();
-  assert.equal(app.remote.calls.findLast(call => call.method === 'POST' && call.route === '/orders').body.payments[0].payment_method, 'credit_card');
   await page.getByRole('button', { name: 'Nova compra' }).click();
 
   await page.getByRole('button', { name: /CONECTAR CHAVE SK/ }).click();
@@ -212,8 +171,29 @@ try {
   await modal.getByLabel('Origem do link').selectOption('dashboard');
   await modal.getByLabel('URL oficial do link').waitFor();
   await modal.getByRole('button', { name: 'Registrar e verificar link' }).waitFor();
+  const secondBrowser = await browser.newContext();
+  const secondPage = await secondBrowser.newPage();
+  await secondPage.goto(app.origin);
+  await secondPage.getByRole('button', { name: /CONECTAR CHAVE SK/ }).click();
+  const secondModal = secondPage.getByRole('dialog');
+  await secondModal.getByLabel('Tipo de acesso').selectOption('register');
+  await secondModal.getByLabel('Nome comercial').fill('Loja em outro navegador');
+  await secondModal.getByLabel('E-mail', { exact: true }).fill('second@lojistas.example');
+  await secondModal.getByLabel('Senha do lojista').fill('senha-individual-segundo-browser');
+  await secondModal.getByRole('button', { name: 'CADASTRAR', exact: true }).click();
+  await secondModal.getByText('Chave não cadastrada').waitFor();
+  const secondId = await secondPage.evaluate(async () => (await (await fetch('/api/admin/merchants')).json())[0].id);
+  assert.equal(await page.evaluate(async id => (await fetch('/api/admin/gateway/test?lojista=' + id)).status, secondId), 403);
+  await modal.getByRole('button', { name: 'Configuração comercial', exact: true }).click();
+  await modal.getByText('Alterar senha do lojista', { exact: true }).click();
+  await modal.getByLabel('Senha atual').fill('senha-individual-browser-0123');
+  await modal.getByLabel('Nova senha').fill('nova-senha-individual-browser-0123');
+  await modal.getByRole('button', { name: 'ALTERAR SENHA', exact: true }).click();
+  await modal.getByText(/Senha atualizada/).waitFor();
+  assert.equal(await secondPage.evaluate(async () => (await fetch('/api/admin/session')).status), 200);
+  await secondBrowser.close();
   assert.deepEqual(errors, []);
-  console.log('Chromium: checkout, modal, autenticação, credenciais, crédito exclusivo e autenticação simulada, ViaCEP, troca de lojista, autorização, download XLSX, Telegram Monitor, cadastro SaaS, saída e responsividade (1448/768/390/320 px).');
+  console.log('Chromium: checkout, modal, autenticação, credenciais, link hospedado e conciliação simulada, troca de lojista, autorização, download XLSX, Telegram Monitor, cadastro SaaS, saída e responsividade (1448/768/390/320 px).');
 } finally {
   await browser?.close();
   await app.close();

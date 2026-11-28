@@ -54,9 +54,9 @@ export class ProviderError extends Error {
   }
 }
 
-async function explicitlyDeniedIP(response) {
+async function explicitDenial(response) {
   const reader = response.body?.getReader();
-  if (!reader) return false;
+  if (!reader) return null;
   let size = 0;
   const chunks = [];
   try {
@@ -64,15 +64,22 @@ async function explicitlyDeniedIP(response) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 4096) return false;
+      if (size > 4096) return null;
       chunks.push(value);
     }
     const raw = Buffer.concat(chunks).toString('utf8');
     const json = JSON.parse(raw);
-    return [json?.message, json?.error, ...Object.values(json?.errors ?? {}).flat()].some(message =>
-      typeof message === 'string' && /\bip(?: address| de origem)?\b/i.test(message) &&
-      /not (?:allowed|authorized|whitelisted)|not in (?:the )?(?:allowlist|whitelist)|n[aã]o (?:permitido|autorizado)|fora da lista/i.test(message));
-  } catch { return false; }
+    const messages = [json?.message, json?.error, ...Object.values(json?.errors ?? {}).flat()]
+      .filter(message => typeof message === 'string');
+    const reasons = [
+      ['provider_ip_allowlist', message => /\bip(?: address| de origem)?\b/i.test(message) &&
+        /not (?:allowed|authorized|whitelisted)|not in (?:the )?(?:allowlist|whitelist)|n[aã]o (?:permitido|autorizado)|fora da lista/i.test(message)],
+      ['provider_revoked_key', message => /(?:api key|secret key|chave)[^.!?]{0,40}(?:revoked|revogad[ao])|revoked (?:api|secret) key/i.test(message)],
+      ['provider_wrong_environment', message => /(?:key|chave|credencial)[^.!?]{0,60}(?:wrong environment|different environment|outro ambiente|ambiente incompat[ií]vel)/i.test(message)],
+      ['provider_invalid_key', message => /invalid (?:api|secret) key|(?:api key|secret key|chave)[^.!?]{0,30}(?:is invalid|inv[aá]lida)/i.test(message)]
+    ];
+    return reasons.find(([, matches]) => messages.some(matches))?.[0] ?? null;
+  } catch { return null; }
   finally { void reader.cancel().catch(() => {}); }
 }
 
@@ -102,7 +109,8 @@ export function makePagarme(fetcher = fetch, { timeout = 8000 } = {}) {
     if (!response.ok) {
       // Classify explicit denials without retaining or exposing the error body.
       if ([401,403].includes(http)) {
-        if (await explicitlyDeniedIP(response)) throw new ProviderError(http, 'provider_ip_allowlist');
+        const category = await explicitDenial(response);
+        if (category) throw new ProviderError(http, category);
       } else await response.body?.cancel().catch(() => {});
       throw new ProviderError(http, httpCategories.get(http) ??
         (http >= 500 ? 'provider_unavailable' : http >= 300 && http < 400 ? 'provider_redirect' : 'provider_http'));
@@ -119,13 +127,21 @@ const accessRoutes = {
   orders: '/orders?size=1', charges: '/charges?size=1', hooks: '/hooks?size=1', links: '/paymentlinks?per_page=1'
 };
 
+export async function readProviderAccess(pagarme, key, name) {
+  const { http, data } = await pagarme(key, accessRoutes[name]);
+  const validLinks = name === 'links' && [data, data?.data].some(value => Array.isArray(value) ||
+    ['data','payment_links','paymentlinks','links','items','results'].some(field => Array.isArray(value?.[field])));
+  const collection = validLinks || Array.isArray(data?.data);
+  const hasErrors = data?.error != null || (data?.errors != null &&
+    (!Array.isArray(data.errors) || data.errors.length > 0));
+  if (!collection || hasErrors) throw new ProviderError(http, 'provider_invalid_json');
+  return { http, data };
+}
+
 export async function inspectProviderAccess(pagarme, key) {
-  const results = await Promise.all(Object.entries(accessRoutes).map(async ([name, path]) => {
+  const results = await Promise.all(Object.keys(accessRoutes).map(async name => {
     try {
-      const { http, data } = await pagarme(key, path);
-      const validLinks = name === 'links' && [data, data?.data].some(value => Array.isArray(value) ||
-        ['data','payment_links','paymentlinks','links','items','results'].some(field => Array.isArray(value?.[field])));
-      if (!validLinks && !Array.isArray(data?.data)) throw new ProviderError(http, 'provider_invalid_json');
+      const { http, data } = await readProviderAccess(pagarme, key, name);
       return [name, { http, category: null, data }];
     } catch (error) {
       if (!(error instanceof ProviderError)) throw error;

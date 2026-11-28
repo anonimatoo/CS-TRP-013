@@ -46,8 +46,8 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
 
   const detected = pagarmeKeyEnvironment(key);
   const changing = busy !== '' && busy !== 'loading';
-  const directActivation = Boolean(gateway?.publicKey && gateway.checkoutReadable !== false);
-  const hostedActivation = Boolean(gateway?.account && !gateway.endpointChecks?.links?.category);
+  const directActivation = Boolean(gateway?.publicKey && gateway.checkoutReadable === true);
+  const hostedActivation = Boolean(gateway?.account && gateway.linksReadable === true);
   const canActivate = directActivation || hostedActivation;
   const endpointLabels: Record<string, string> = { orders: 'Pedidos', charges: 'Cobranças', hooks: 'Webhooks', links: 'Links de pagamento' };
 
@@ -137,8 +137,14 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
         <div><dt>Conta Pagar.me</dt><dd>{gateway.account ?? 'A verificar'}</dd></div>
         <div><dt>Chave cadastrada</dt><dd>{gateway.hasKey ? 'Sim' : 'Não'}</dd></div>
         <div><dt>Autenticação</dt><dd>{gateway.authenticated === null ? 'A verificar' : gateway.authenticated ? 'Confirmada em uma ou mais rotas' : 'Recusada nas rotas consultadas'}</dd></div>
+        <div><dt>Leitura de links</dt><dd>{gateway.linksReadable == null ? 'A verificar' : gateway.linksReadable ? 'Confirmada' : 'Acesso recusado'}</dd></div>
         <div><dt>Leitura de pedidos</dt><dd>{gateway.checkoutReadable === null ? 'A verificar' : gateway.checkoutReadable ? 'Confirmada' : 'Acesso recusado'}</dd></div>
-        <div><dt>Processamento</dt><dd>{gateway.activationBlock ? 'Bloqueado no servidor' : gateway.enabled ? 'Ativado' : 'Desativado'}</dd></div>
+        <div><dt>Criação de links</dt><dd>{gateway.linkCreation?.category
+          ? providerErrorLabel(gateway.linkCreation.category)
+          : gateway.linkCreation?.verifiedAt ? 'Confirmada pela Pagar.me' : 'A verificar'}
+          {gateway.linkCreation?.http != null && ' · HTTP ' + gateway.linkCreation.http}</dd></div>
+        <div><dt>Processamento</dt><dd>{gateway.activationBlock ? 'Bloqueado no servidor' : !gateway.enabled ? 'Desativado' :
+          gateway.connected && hostedActivation ? 'Checkout hospedado liberado' : 'Checkout hospedado indisponível'}</dd></div>
         <div><dt>Última atualização</dt><dd>{dateTime(gateway.updatedAt)}</dd></div>
         <div><dt>Último teste</dt><dd>{dateTime(gateway.testedAt)}</dd></div>
         <div><dt>Pagamentos reais no servidor</dt><dd>{gateway.runtime?.livePaymentsAllowed ? 'Permitidos' : 'Bloqueados'}</dd></div>
@@ -191,7 +197,7 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
       </div>
       <p className="help">A PK é usada apenas no checkout direto. Links hospedados usam a SK no servidor. Confirme as condições comerciais com a Pagar.me.</p>
       <dl className="gateway-facts">
-        <div><dt>Crédito no checkout</dt><dd>{gateway.enabled && !gateway.activationBlock && gateway.checkoutReadable !== false && gateway.available.credit_card ? 'Disponível' : 'Indisponível'}</dd></div>
+        <div><dt>Crédito no checkout</dt><dd>{gateway.enabled && gateway.connected && !gateway.activationBlock && hostedActivation ? 'Disponível' : 'Indisponível'}</dd></div>
 
       </dl>
       <button className="button secondary" disabled={!!busy || !gateway.connected}>Salvar modalidades</button>

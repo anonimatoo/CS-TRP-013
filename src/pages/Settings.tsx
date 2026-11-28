@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Field, Loader } from '../components/UI';
 import { api, merchantPath, brl, explain, type Environment, type Product } from '../services/api';
 
-export function Settings({ csrf, onChange, merchant }: { merchant: string; csrf: string; onChange: () => void }) {
+export function Settings({ csrf, onChange, merchant, canChangePassword }: { merchant: string; csrf: string; onChange: () => void; canChangePassword: boolean }) {
   const [product, setProduct] = useState<Product>();
   const [price, setPrice] = useState('');
   const [busy, setBusy] = useState(true);
@@ -31,6 +31,26 @@ export function Settings({ csrf, onChange, merchant }: { merchant: string; csrf:
     finally { setBusy(false); }
   }
 
+  const [passwords, setPasswords] = useState({ currentPassword: '', newPassword: '' });
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [passwordResult, setPasswordResult] = useState({ text: '', error: false });
+
+  async function updatePassword(event: FormEvent) {
+    event.preventDefault();
+    if (savingPassword) return;
+    setSavingPassword(true);
+    setPasswordResult({ text: '', error: false });
+    try {
+      await api(merchantPath('/admin/password', merchant), { method: 'PUT', csrf, body: passwords });
+      setPasswords({ currentPassword: '', newPassword: '' });
+      setPasswordResult({ text: 'Senha atualizada. As outras sessões deste lojista foram encerradas.', error: false });
+    } catch (error) {
+      setPasswordResult({ text: explain(error), error: true });
+    } finally {
+      setSavingPassword(false);
+    }
+  }
+
   return <>
     {product ? <form onSubmit={submit}>
       <div className="fields two admin-fields">
@@ -47,5 +67,19 @@ export function Settings({ csrf, onChange, merchant }: { merchant: string; csrf:
       <button className="button primary" disabled={busy}>{busy && <Loader />} SALVAR CONFIGURAÇÃO</button>
     </form> : busy && <p><Loader /> Carregando produto</p>}
     {message.text && <p className={'notice ' + (message.error ? 'error' : 'success')} role={message.error ? 'alert' : 'status'}>{message.text}</p>}
+    {canChangePassword && <details>
+      <summary>Alterar senha do lojista</summary>
+      <form onSubmit={updatePassword}>
+        <div className="fields two admin-fields">
+          <Field label="Senha atual" type="password" autoComplete="current-password" required minLength={12} maxLength={128}
+            value={passwords.currentPassword} onChange={e => setPasswords({ ...passwords, currentPassword: e.target.value })} />
+          <Field label="Nova senha" type="password" autoComplete="new-password" required minLength={12} maxLength={128}
+            value={passwords.newPassword} onChange={e => setPasswords({ ...passwords, newPassword: e.target.value })} />
+        </div>
+        <button className="button primary" disabled={savingPassword}>{savingPassword && <Loader />} ALTERAR SENHA</button>
+        {passwordResult.text && <p className={'notice ' + (passwordResult.error ? 'error' : 'success')} role={passwordResult.error ? 'alert' : 'status'}>{passwordResult.text}</p>}
+      </form>
+    </details>}
+
   </>;
 }

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { pagarmeKeyEnvironment } from '../shared/validation.mjs';
 import { audit, one } from './db.mjs';
 import { HttpError, decrypt, encrypt } from './security.mjs';
-import { hostedCheckoutName, inspectProviderAccess, ProviderError } from './pagarme.mjs';
+import { hostedCheckoutName, inspectProviderAccess, readProviderAccess, ProviderError } from './pagarme.mjs';
 
 export const environment = z.enum(['test','live']);
 const accountId = z.string().trim().regex(/^acc_[A-Za-z0-9]{4,100}$/);
@@ -19,8 +19,16 @@ const fingerprint = (config, secret) => createHmac('sha256', config.encryptionKe
   .update('pagarme-sk:' + secret).digest('hex');
 export const gatewayRow = (db, merchant, env, lock = false) =>
   one(db, 'SELECT * FROM cs_trp_013_v2.gateway WHERE merchant_id=$1 AND environment=$2' + (lock ? ' FOR UPDATE' : ''), [merchant, env]);
-export const gatewaySecret = (config, row) => decrypt(config.encryptionKey, row.secret,
-  context(row.environment, row.account, row.secret_scoped ? row.merchant_id : undefined));
+export function gatewaySecret(config, row) {
+  try {
+    return decrypt(config.encryptionKey, row.secret, context(row.environment, row.account, row.secret_scoped ? row.merchant_id : undefined));
+  } catch {
+    throw new HttpError(503, 'Falha ao descriptografar a credencial cadastrada.', { category: 'gateway_encryption' });
+  }
+}
+
+export const hostedAvailable = (row, config) => Boolean(row.secret && row.account && row.enabled && row.last_ok &&
+  row.endpoint_checks?.links?.category === null && (row.environment !== 'live' || config.allowLive));
 
 function readableSecret(config, row) {
   if (!row?.secret) return null;
@@ -67,13 +75,16 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
   const meta = row => ({
     merchantId: merchant, account: row.account, environment: row.environment, hasKey: Boolean(row.secret), enabled: row.enabled, connected: row.last_ok,
     testedAt: row.tested_at, updatedAt: row.updated_at, http: row.last_http, message: row.last_message,
-    authenticated: row.last_authenticated ?? (row.last_ok ? true : row.last_http === 401 ? false : null),
-    checkoutReadable: row.checkout_readable ?? (row.last_ok ? true : null),
+    authenticated: row.last_authenticated ?? null,
+    checkoutReadable: row.checkout_readable ?? null,
     readError: row.last_error ?? null,
+    linksReadable: row.endpoint_checks?.links?.category === null ? true :
+      [401,403].includes(row.endpoint_checks?.links?.http) ? false : null,
     endpointChecks: row.endpoint_checks ?? {},
     runtime: { production: config.production, livePaymentsAllowed: config.allowLive, origin: config.origin, apiPort: config.apiPort ?? null },
     commercialAuthorization: 'unverified',
     debitApprovalConfigured: Boolean(debitApproval(config, row)),
+    linkCreation: row.link_creation ?? null,
     checkoutCreationVerifiedAt: row.checkout_creation_verified_at ?? null,
     checkoutAttemptedAt: row.checkout_attempted_at ?? null,
     checkoutHttp: row.checkout_http ?? null,
@@ -138,6 +149,9 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
         provider_unavailable: 'A Pagar.me está temporariamente indisponível.',
         provider_timeout: 'As consultas à Pagar.me excederam o tempo limite.',
         provider_authentication: 'A Pagar.me recusou a autenticação da Secret Key.',
+        provider_invalid_key: 'A Pagar.me informou que a credencial é inválida.',
+        provider_revoked_key: 'A Pagar.me informou que a credencial foi revogada.',
+        provider_wrong_environment: 'A Pagar.me informou que a credencial pertence a outro ambiente.',
         provider_permission: 'A Secret Key não tem permissão para uma das consultas da Pagar.me.',
         gateway_account_mismatch: 'A conta ou a referência consultada diverge do histórico local.',
         gateway_account_unverified: 'A nova credencial ainda não comprova vínculo com o pedido em aberto.'
@@ -167,7 +181,7 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
     const secretEnvironment = pagarmeKeyEnvironment(secret);
     if (secretEnvironment !== env) {
       const label = secretEnvironment === 'test' ? 'Sandbox' : 'Produção';
-      throw new HttpError(422, 'A Secret Key (SK) é de ' + label + '. Selecione esse ambiente para cadastrá-la.');
+      throw new HttpError(422, 'A Secret Key (SK) é de ' + label + '. Selecione esse ambiente para cadastrá-la.', { category: 'gateway_wrong_environment' });
     }
     const recent = await one(db, `SELECT id FROM cs_trp_013_v2.orders
       WHERE environment=$1 AND merchant_id=$2 AND status NOT IN ('request_failed','authentication_incomplete') AND (dashboard_link_url IS NULL OR checkout_provider_id IS NOT NULL)
@@ -200,14 +214,16 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
       if (recent?.id !== currentHistory?.id || (currentHistory?.account && currentHistory.account !== account)) {
         throw new HttpError(409, 'Um pedido foi registrado durante a validação. Tente novamente.');
       }
+      const verifiedSameAccount = account !== null && account === before.account;
+      const checkoutPublicKey = publicKey ?? (verifiedSameAccount ? before.public_key : null);
       const row = await one(client, `UPDATE cs_trp_013_v2.gateway SET
-        account=$2,secret=$3,secret_scoped=true,secret_fingerprint=$10,public_key=$8,endpoint_checks=$11::jsonb,enabled=(enabled AND $8::text IS NOT NULL),debit_enabled=false,debit_authorization_reference=NULL,
+        account=$2,secret=$3,secret_scoped=true,secret_fingerprint=$10,public_key=$8,endpoint_checks=$11::jsonb,enabled=(enabled AND ($12 OR ($8::text IS NOT NULL AND $7 IS TRUE))),debit_enabled=false,debit_authorization_reference=NULL,
         credit_requires_3ds=true,debit_requires_3ds=true,last_ok=true,last_http=$4,last_message=$5,
         last_authenticated=$6,checkout_readable=$7,last_error=NULL,
-        checkout_creation_verified_at=NULL,checkout_attempted_at=NULL,checkout_http=NULL,checkout_error=NULL,
+        checkout_creation_verified_at=NULL,checkout_attempted_at=NULL,checkout_http=NULL,checkout_error=NULL,link_creation=NULL,
         tested_at=now(),updated_at=now(),version=version+1 WHERE environment=$1 AND merchant_id=$9 RETURNING *`,
-      [env, account, sealed, checked.http, checked.message, checked.authenticated, checked.checkoutReadable, publicKey ?? null,
-        merchant, fingerprint(config, secret), JSON.stringify(checked.checks)]);
+      [env, account, sealed, checked.http, checked.message, checked.authenticated, checked.checkoutReadable, checkoutPublicKey,
+        merchant, fingerprint(config, secret), JSON.stringify(checked.checks), Boolean(account && checked.checks.links.category === null)]);
       await audit(client, 'gateway.' + action, { environment: env, account }, merchant);
       return meta(row);
     });
@@ -218,7 +234,7 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
     if (!before.secret) throw new HttpError(409, 'Cadastre a chave antes de testar a conexão.');
     const checked = await probe(gatewaySecret(config, before), before.account);
     let threeDS = null;
-    if (checked.connected) {
+    if (checked.connected && before.public_key) {
       try {
         await stoneToken(gatewaySecret(config, before), env, stoneFetch);
         threeDS = true;
@@ -231,10 +247,11 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
       await checkVersion(client, before);
       const account = checked.connected ? checked.account ?? before.account : before.account;
       const secret = gatewaySecret(config, before);
-      const sealed = encrypt(config.encryptionKey, secret, context(env, account, merchant));
+      const sealed = before.secret_scoped && before.account === account ? before.secret :
+        encrypt(config.encryptionKey, secret, context(env, account, merchant));
       const row = await one(client, `UPDATE cs_trp_013_v2.gateway SET
         account=$9,secret=$10,secret_scoped=true,secret_fingerprint=$11,endpoint_checks=$12::jsonb,last_ok=$2,last_http=$3,last_message=$4,last_error=$5,last_authenticated=$6,checkout_readable=$7,
-        tested_at=now(),enabled=(enabled AND $2),version=version+1
+        tested_at=now(),version=version+1
         WHERE environment=$1 AND merchant_id=$8 RETURNING *`,
       [env, checked.connected, checked.http, checked.message, checked.category, checked.authenticated, checked.checkoutReadable,
         merchant, account, sealed, fingerprint(config, secret), JSON.stringify(checked.checks)]);
@@ -246,14 +263,17 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
   async function change(env, action, form) {
     const before = await gatewayRow(db, merchant, env);
     if (!before.secret) throw new HttpError(409, 'Nenhuma chave cadastrada.');
+    let endpointChecks = before.endpoint_checks;
     if (action === 'activate') {
       const block = activationBlock(env);
       if (block) throw new HttpError(409, block);
       if (form?.confirmed !== true) throw new HttpError(422, 'Confirme a ativação das cobranças na Pagar.me.');
       if (!before.last_ok) throw new HttpError(409, 'Execute um teste de conexão bem-sucedido.');
-      if ((!before.public_key || before.checkout_readable === false) && !before.account) throw new HttpError(409, 'Vincule a conta Pagar.me ou cadastre a chave pública para o checkout direto.');
-      await pagarme(gatewaySecret(config, before), before.public_key && before.checkout_readable !== false
-        ? '/orders?size=1' : '/paymentlinks?per_page=1');
+      const direct = before.public_key && before.checkout_readable === true;
+      if (!before.account && !direct) throw new HttpError(409, 'Confirme a titularidade da conta e a leitura de links na Pagar.me.');
+      const route = before.account && (!direct || before.endpoint_checks?.links?.category === null) ? 'links' : 'orders';
+      const { http } = await readProviderAccess(pagarme, gatewaySecret(config, before), route);
+      endpointChecks = { ...endpointChecks, [route]: { http, category: null } };
     }
     if (action === 'disconnect' && form?.confirmed !== true) throw new HttpError(422, 'Confirme a desconexão da chave.');
     return db.tx(async client => {
@@ -263,10 +283,10 @@ export function makeGateway(db, config, pagarme, stoneFetch, merchant) {
             secret=NULL,secret_fingerprint=NULL,public_key=NULL,debit_enabled=false,debit_authorization_reference=NULL,
             credit_requires_3ds=true,debit_requires_3ds=true,last_ok=NULL,last_http=NULL,last_message=NULL,tested_at=NULL,
             last_error=NULL,last_authenticated=NULL,checkout_readable=NULL,endpoint_checks=NULL,
-            checkout_creation_verified_at=NULL,checkout_attempted_at=NULL,checkout_http=NULL,checkout_error=NULL,
+            checkout_creation_verified_at=NULL,checkout_attempted_at=NULL,checkout_http=NULL,checkout_error=NULL,link_creation=NULL,
             enabled=false,updated_at=now(),version=version+1 WHERE environment=$1 AND merchant_id=$2 RETURNING *`, [env, merchant])
         : await one(client, `UPDATE cs_trp_013_v2.gateway SET
-            enabled=$2,updated_at=now(),version=version+1 WHERE environment=$1 AND merchant_id=$3 RETURNING *`, [env, action === 'activate', merchant]);
+            enabled=$2,endpoint_checks=$4::jsonb,updated_at=now(),version=version+1 WHERE environment=$1 AND merchant_id=$3 RETURNING *`, [env, action === 'activate', merchant, JSON.stringify(endpointChecks)]);
       await audit(client, 'gateway.' + action, { environment: env, account: before.account }, merchant);
       return meta(row);
     });

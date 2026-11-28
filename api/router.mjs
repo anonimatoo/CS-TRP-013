@@ -13,13 +13,21 @@ function restoreApiPath(req) {
   req.url = '/api/' + path + request.search;
 }
 export default async function handler(req, res) {
+  let category = 'runtime_configuration';
   try {
-    app ??= createApp({ db: createDatabase(makePool(process.env.DATABASE_URL)), config: configFromEnv() });
+    if (!app) {
+      const config = configFromEnv();
+      category = 'database_configuration';
+      const db = createDatabase(makePool(process.env.DATABASE_URL));
+      category = 'runtime_initialization';
+      app = createApp({ db, config });
+    }
   } catch {
+    console.error('Falha na inicialização CS TRP 013', { category });
     res.statusCode = 503;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.end(JSON.stringify({ message: 'Configuração do serviço indisponível.' }));
+    res.end(JSON.stringify({ message: 'Configuração do serviço indisponível.', category }));
     return;
   }
   restoreApiPath(req);

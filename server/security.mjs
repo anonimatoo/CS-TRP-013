@@ -106,10 +106,18 @@ export function makeSecurity(db, config) {
     next();
   }
 
-  async function startSession(res, merchant = null) {
+  async function startSession(res, merchant = null, passwordHash) {
     const token = secretToken();
     const csrfToken = secretToken();
-    await db.query("INSERT INTO cs_trp_013_v2.sessions(id,csrf,expires_at,merchant_id) VALUES ($1,$2,now()+interval '4 hours',$3)", [identify(token), csrfToken, merchant]);
+    const persist = client => client.query("INSERT INTO cs_trp_013_v2.sessions(id,csrf,expires_at,merchant_id) VALUES ($1,$2,now()+interval '4 hours',$3)", [identify(token), csrfToken, merchant]);
+    if (passwordHash) {
+      await db.tx(async client => {
+        const account = await one(client, `SELECT merchant_id FROM cs_trp_013_v2.merchant_accounts
+          WHERE merchant_id=$1 AND password_hash=$2 FOR SHARE`, [merchant, passwordHash]);
+        if (!account) throw new HttpError(401, 'E-mail ou senha incorretos.');
+        await persist(client);
+      });
+    } else await persist(db);
     res.cookie(cookie, token, { ...cookieOptions, maxAge: 14400000 }).json({ csrf: csrfToken });
   }
 

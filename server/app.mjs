@@ -1,4 +1,4 @@
-import { authenticateMerchant, registerMerchant } from './merchant-accounts.mjs';
+import { authenticateMerchant, changeMerchantPassword, registerMerchant } from './merchant-accounts.mjs';
 import { inspectConnectivity } from './connectivity.mjs';
 import { makeTelegram } from './telegram.mjs';
 import { diagnoseDebit } from './debit-diagnostics.mjs';
@@ -8,8 +8,8 @@ import { cardAvailability, cardMethod, requires3ds, stoneToken } from './cards.m
 import express from 'express';
 import helmet from 'helmet';
 import { z } from 'zod';
-import { audit, one } from './db.mjs';
-import { bindGatewayAccount, environment, gatewayRow, gatewaySecret, makeGateway } from './gateway.mjs';
+import { audit, databaseErrorCode, one } from './db.mjs';
+import { bindGatewayAccount, environment, gatewayRow, gatewaySecret, hostedAvailable, makeGateway } from './gateway.mjs';
 import { confirmedPaymentStatus, makePagarme, ProviderError, providerId } from './pagarme.mjs';
 import { makePayments, payment, productRow, publicOrder } from './payments.mjs';
 import { equalSecret, HttpError, makeSecurity } from './security.mjs';
@@ -95,7 +95,7 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     const ready = Boolean(product.enabled && product.amount && current.enabled && current.last_ok && current.checkout_readable !== false && current.secret &&
       (current.environment !== 'live' || config.allowLive));
     const methods = { ...cardAvailability(current, config), debit_card: false };
-    res.json({ ...safeShop(product), ready: ready && Object.values(methods).some(Boolean),
+    res.json({ ...safeShop(product), hostedReady: Boolean(product.enabled && product.amount && hostedAvailable(current, config)), ready: ready && Object.values(methods).some(Boolean),
       methods: ready ? methods : { credit_card: false, debit_card: false },
       publicKey: ready ? current.public_key : null, gatewayVersion: current.version,
       requires3ds: { credit_card: current.credit_requires_3ds, debit_card: current.debit_requires_3ds } });
@@ -132,6 +132,17 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
       throw new HttpError(409, 'A autenticação não está disponível para este checkout.', { safeToRetry: true });
     }
     res.json({ token: await stoneToken(gatewaySecret(config, row), row.environment, stoneFetch) });
+  });
+
+  app.post('/api/checkout/hosted', security.origin, security.limit('checkout', 12, 120), async (req, res) => {
+    const input = parse(z.object({
+      id: uuidParam, merchantId: merchantId.optional(), version: z.number().int(),
+      gatewayVersion: z.number().int(), installments: z.number().int().min(1).max(24)
+    }).strict(), req.body, 'Revise a referência e o parcelamento.');
+    const merchant = await publicMerchant(req);
+    validateCheckoutMerchant(input, merchant);
+    const receipt = publicOrder(await scopedPayments(merchant).submitHosted(input));
+    res.json(receipt.environment === 'live' && !config.allowLive ? { ...receipt, checkoutUrl: null } : receipt);
   });
 
   app.post('/api/orders', security.origin, security.limit('checkout', 12, 120), async (req, res) => {
@@ -197,7 +208,8 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     });
   app.post('/api/merchant/login', security.origin, security.limit('merchant-login', 12, 900),
     security.limit('merchant-login-total', 120, 900, true), async (req, res) => {
-      await security.startSession(res, await authenticateMerchant(db, req.body));
+      const account = await authenticateMerchant(db, req.body);
+      await security.startSession(res, account.merchant_id, account.password_hash);
     });
 
   function platformOnly(req, _res, next) {
@@ -238,6 +250,12 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     }
     res.locals.payments = scopedPayments(merchant);
     next();
+  });
+
+  app.put('/api/admin/password', security.limit('merchant-password', 8, 900), async (req, res) => {
+    if (!req.admin.merchant_id) throw new HttpError(403, 'Esta ação é exclusiva de contas de lojista.');
+    await changeMerchantPassword(db, res.locals.merchant.id, req.admin.id, req.body);
+    res.json({ ok: true });
   });
 
   app.get('/api/admin/telegram', async (_req, res) => {
@@ -448,6 +466,11 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     if (error instanceof ProviderError) {
       const messages = {
         provider_authentication: 'A Pagar.me recusou a autenticação nesta rota.',
+        provider_invalid_key: 'A Pagar.me informou que a credencial é inválida.',
+        provider_revoked_key: 'A Pagar.me informou que a credencial foi revogada.',
+        provider_wrong_environment: 'A Pagar.me informou que a credencial pertence a outro ambiente.',
+        provider_timeout: 'A consulta à Pagar.me excedeu o tempo limite.',
+        gateway_encryption: 'Falha ao descriptografar a credencial cadastrada.',
         provider_permission: 'A Pagar.me negou acesso a esta rota. Confirme a permissão da conta.',
         provider_rate_limit: 'A Pagar.me limitou as requisições. Aguarde antes de repetir.',
         provider_unavailable: 'A Pagar.me está temporariamente indisponível.',
@@ -455,6 +478,11 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
       };
       return res.status(502).json({ message: messages[error.category] ?? 'A Pagar.me não concluiu a consulta. Concilie antes de repetir.',
         http: error.http, category: error.category });
+    }
+    const databaseCode = databaseErrorCode(error);
+    if (databaseCode) {
+      console.error('Falha PostgreSQL CS TRP 013', { code: databaseCode });
+      return res.status(503).json({ message: 'Banco de dados temporariamente indisponível.', category: 'database_unavailable' });
     }
     if (error.type === 'entity.too.large') return res.status(413).json({ message: 'Solicitação muito grande.' });
     if (error.type === 'entity.parse.failed') return res.status(400).json({ message: 'JSON inválido.' });

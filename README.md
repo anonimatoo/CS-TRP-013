@@ -110,7 +110,7 @@ Em **Gateway**, selecione o lojista e o ambiente e copie a **URL privada do webh
 
 ## Pagamentos e conciliação
 
-- O navegador tokeniza o cartão diretamente na Pagar.me. O servidor envia `POST /orders` com `credit_card` ou `debit_card`. Quando configurado, o SDK oficial Stone abre o desafio do emissor e devolve a referência de autenticação para o pedido. [Tokenização](https://docs.pagar.me/reference/criar-token-cart%C3%A3o-1) · [Manual 3DS](https://docs.pagar.me/docs/manual-integracao-3ds)
+- O checkout público cria um link oficial via `POST /paymentlinks` com a SK do lojista. A Pagar.me recebe os dados do comprador e do cartão e conduz a autenticação exigida. O produto define o valor, o parcelamento e o modo de captura. A API de pedidos tokenizados permanece disponível para integrações existentes. [Autenticação V5](https://docs.pagar.me/reference/autentica%C3%A7%C3%A3o-2) · [Criar link](https://docs.pagar.me/reference/criar-link)
 - A aplicação reserva o pedido no Neon antes de enviá-lo e usa a referência local em `Idempotency-Key`. Uma resposta incerta mantém a referência em conciliação, sem um novo POST. Consulte **Transações → Consultar provedor** para reconciliar por referência, verificar recusa, capturar crédito quando autorizado ou estornar. Links antigos continuam disponíveis para conciliação e retomada quando ainda válidos.
 - O histórico e a exportação CSV mostram modalidade, valor autorizado, referências da Pagar.me, status do pagamento, status retornado pelo SDK de autenticação e código ou motivo de recusa quando disponíveis. A exportação está limitada a 10.000 registros por ambiente.
 

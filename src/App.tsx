@@ -146,7 +146,7 @@ export default function App() {
             {(tab === 'dashboard' || tab === 'transactions') && <label className="field env-field">Ambiente<select value={env} onChange={e => setEnv(e.target.value as Environment)}><option value="test">Sandbox</option><option value="live">Produção</option></select></label>}
             {tab === 'gateway' && !merchant.quarantined && <Gateway key={merchant.id} merchant={merchant.id} csrf={csrf} env={env} product={merchantProduct?.merchantId === merchant.id ? merchantProduct : null} onCommercialSettings={() => setTab('settings')} onEnvironmentChange={setEnv} onChange={refresh} onExpired={() => setCsrf('')} />}
             {tab === 'dashboard' && <Dashboard key={merchant.id + env} merchant={merchant.id} env={env} />}
-            {tab === 'settings' && !merchant.quarantined && <Settings key={merchant.id} merchant={merchant.id} csrf={csrf} onChange={() => {
+            {tab === 'settings' && !merchant.quarantined && <Settings key={merchant.id} merchant={merchant.id} csrf={csrf} canChangePassword={!platform} onChange={() => {
               refresh();
               void loadMerchantProduct(merchant.id).then(setMerchantProduct).catch(() => {});
             }} />}

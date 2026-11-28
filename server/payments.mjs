@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { digits, validCpf, states } from '../shared/validation.mjs';
 import { audit, one } from './db.mjs';
-import { bindGatewayAccount, gatewayRow, gatewaySecret } from './gateway.mjs';
+import { bindGatewayAccount, gatewayRow, gatewaySecret, hostedAvailable } from './gateway.mjs';
 import { confirmedPaymentStatus, hostedCheckoutName, hostedCheckoutUrl, inspectCheckoutUrl, ProviderError, providerId, readPayment } from './pagarme.mjs';
 import { HttpError } from './security.mjs';
 
@@ -38,6 +38,9 @@ const rejectedCreation = new Set([400,401,403,422]);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const incompleteOrderLists = ['orders_list_invalid_shape', 'provider_non_json'];
+const unavailableOrderReads = ['provider_authentication', 'provider_permission', 'provider_invalid_key',
+  'provider_revoked_key', 'provider_wrong_environment', 'provider_ip_allowlist'];
+
 const inconsistentOrders = [...incompleteOrderLists, 'order_reference_mismatch', 'order_reference_ambiguous',
   'order_response_invalid_shape', 'order_amount_mismatch'];
 const linkPageSize = 30;
@@ -319,7 +322,7 @@ export function makePayments(db, config, pagarme, merchant) {
     const link = validateCheckout(row, result, operation);
     const closed = closedLinkStatuses.includes(link.remoteStatus);
     const available = link.remoteStatus === 'active' && !link.used && link.expires.getTime() > Date.now() &&
-      (!orderError || (link.singleSession && incompleteOrderLists.includes(orderError.category) &&
+      (!orderError || (link.singleSession && [...incompleteOrderLists, ...unavailableOrderReads].includes(orderError.category) &&
         !orderError.diagnostic.matchingOrderEvidence));
     const closedWithoutOrder = closed && !link.used && !orderError && creationHttp == null;
     const state = available ? (orderError ? 'checkout_found_order_unverified' : 'checkout_found') :
@@ -358,6 +361,16 @@ export function makePayments(db, config, pagarme, merchant) {
   }
 
   async function recordCreation(gateway, row, http, error = null) {
+    if (row.hosted_checkout) {
+      await db.query(`UPDATE cs_trp_013_v2.gateway
+        SET link_creation=jsonb_build_object('attemptedAt', $3::timestamptz, 'http', $4::integer,
+          'category', $5::text, 'verifiedAt', CASE WHEN $5::text IS NULL THEN to_jsonb($3::timestamptz)
+            ELSE link_creation->'verifiedAt' END)
+        WHERE environment=$1 AND merchant_id=$6 AND secret=$2
+          AND (link_creation IS NULL OR (link_creation->>'attemptedAt')::timestamptz <= $3)`,
+      [gateway.environment, gateway.secret, row.checkout_attempted_at, http, error, merchant]);
+      return;
+    }
     await db.query(`UPDATE cs_trp_013_v2.gateway SET checkout_attempted_at=$3,checkout_http=$4,checkout_error=$5,
       checkout_creation_verified_at=CASE WHEN $5::text IS NULL THEN $3 ELSE checkout_creation_verified_at END
       WHERE environment=$1 AND merchant_id=$6 AND secret=$2 AND (checkout_attempted_at IS NULL OR checkout_attempted_at <= $3)`,
@@ -415,7 +428,7 @@ export function makePayments(db, config, pagarme, merchant) {
     }
   }
 
-  async function createLink(env, { id, name, amount, installments, dashboardUrl }) {
+  async function createLink(env, { id, name, amount, installments, dashboardUrl }, storefront) {
     let requestedUrl = null;
     if (dashboardUrl !== undefined) {
       const candidate = hostedCheckoutUrl(dashboardUrl);
@@ -424,15 +437,27 @@ export function makePayments(db, config, pagarme, merchant) {
       }
       requestedUrl = candidate;
     }
-    const { row, gateway } = await db.tx(async client => {
-      const current = await gatewayRow(client, merchant, env, true);
+    const { row, gateway, operation } = await db.tx(async client => {
+      const product = storefront ? await productRow(client, merchant, true) : null;
+      const current = await gatewayRow(client, merchant, product?.environment ?? env, true);
       const existing = await get(id, client);
       if (existing) {
-        if (!existing.hosted_checkout || existing.price_version !== null || env !== existing.environment ||
+        if (storefront && existing.hosted_checkout && existing.price_version === storefront.version &&
+            installments === existing.installments) return { row: existing };
+        if (storefront || !existing.hosted_checkout || existing.price_version !== null || env !== existing.environment ||
             existing.amount !== amount || existing.product_name !== name || installments !== existing.installments || existing.dashboard_link_url !== requestedUrl) {
           throw new HttpError(409, 'Esta referência já tem outras condições de pagamento.');
         }
         return { row: existing };
+      }
+      if (storefront) {
+        if (!product.enabled || !product.amount || !hostedAvailable(current, config)) {
+          throw new HttpError(503, 'Pagamento indisponível no momento.', { safeToRetry: true });
+        }
+        if (product.version !== storefront.version || current.version !== storefront.gatewayVersion ||
+            installments > Math.min(product.amount, product.max_installments)) {
+          throw new HttpError(409, 'O lojista atualizou o checkout. Revise o valor e tente novamente.', { safeToRetry: true });
+        }
       }
       if (!requestedUrl && (!current.secret || !current.account || !current.enabled || !current.last_ok ||
           (env === 'live' && !config.allowLive))) {
@@ -440,24 +465,30 @@ export function makePayments(db, config, pagarme, merchant) {
       }
       const row = await one(client, `INSERT INTO cs_trp_013_v2.orders
         (id,merchant_id,environment,account,amount,installments,product_name,status,hosted_checkout,payment_method,
-          checkout_attempted_at,dashboard_link_url,reconciliation_state)
+          checkout_attempted_at,dashboard_link_url,reconciliation_state,price_version)
         VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8::text IS NULL THEN 'processing' ELSE 'pending' END,true,'credit_card',
-          now(),$8,CASE WHEN $8::text IS NOT NULL THEN 'dashboard_unverified' END) ON CONFLICT DO NOTHING RETURNING *`,
-      [id, merchant, env, current.account, amount, installments, name, requestedUrl]);
+          now(),$8,CASE WHEN $8::text IS NOT NULL THEN 'dashboard_unverified' END,$9) ON CONFLICT DO NOTHING RETURNING *`,
+      [id, merchant, current.environment, current.account, product?.amount ?? amount, installments, product?.name ?? name, requestedUrl, product?.version ?? null]);
       if (!row) throw new HttpError(409, 'Referência indisponível.');
-      return { row, gateway: current };
+      return { row, gateway: current, operation: product?.operation };
     });
     if (row.dashboard_link_url) return refreshDashboardLink(row, AbortSignal.timeout(16000));
     if (!gateway) return status(row);
     let http;
     try {
       const key = paymentSecret(gateway);
+      const returnUrl = new URL('/', config.origin);
+      if (storefront) {
+        returnUrl.searchParams.set('lojista', merchant);
+        returnUrl.searchParams.set('pedido', row.id);
+      }
       const result = await pagarme(key, '/paymentlinks', { method: 'POST', idempotency: row.id, body: {
         type: 'order', is_building: false, name: hostedCheckoutName(row.id), order_code: row.id,
         max_sessions: 1, max_paid_sessions: 1, expires_in: checkoutMinutes,
-        cart_settings: { items: [{ name, amount, default_quantity: 1 }] },
+        ...(storefront ? { flow_settings: { success_url: returnUrl.href } } : {}),
+        cart_settings: { items: [{ name: row.product_name, amount: row.amount, default_quantity: 1 }] },
         payment_settings: { accepted_payment_methods: ['credit_card'], credit_card_settings: {
-          operation_type: 'auth_and_capture', installments: [{ number: installments, total: amount }]
+          operation_type: operation ?? 'auth_and_capture', installments: [{ number: row.installments, total: row.amount }]
         } }
       } });
       http = result.http;
@@ -541,7 +572,7 @@ export function makePayments(db, config, pagarme, merchant) {
     try {
       return gatewaySecret(config, gateway);
     } catch {
-      throw new ProviderError(null, 'gateway_configuration');
+      throw new ProviderError(null, 'gateway_encryption');
     }
   }
 
@@ -694,8 +725,9 @@ export function makePayments(db, config, pagarme, merchant) {
         if (result.data !== undefined) return await applyProviderOrder(row, result);
       } catch (error) {
         const incompatible = error instanceof ProviderError && error.diagnostic?.operation === 'GET /orders' &&
-          inconsistentOrders.includes(error.category);
-        if (!row.hosted_checkout || row.provider_order || !incompatible || error.http < 200 || error.http >= 300) throw error;
+          ((inconsistentOrders.includes(error.category) && error.http >= 200 && error.http < 300) ||
+            unavailableOrderReads.includes(error.category));
+        if (!row.hosted_checkout || row.provider_order || !incompatible) throw error;
         orderError = error;
       }
       if (row.hosted_checkout) return await refreshHostedCheckout(key, current, { orderError, signal });
@@ -800,5 +832,5 @@ export function makePayments(db, config, pagarme, merchant) {
       ON CONFLICT DO NOTHING`, [eventId, kind, row.id, merchant, row.environment]);
   }
 
-  return { submit, createLink, get, status, refresh, operate, hook };
+  return { submit, createLink, submitHosted: input => createLink(null, input, input), get, status, refresh, operate, hook };
 }

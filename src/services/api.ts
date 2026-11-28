@@ -17,6 +17,7 @@ export interface Product {
   maxInstallments: number;
   enabled: boolean;
   ready?: boolean;
+  hostedReady?: boolean;
   publicKey?: string | null;
   methods?: Record<CardMethod, boolean>;
   requires3ds?: Record<CardMethod, boolean>;
@@ -71,6 +72,8 @@ export interface Gateway {
   activationBlock: string | null;
   authenticated: boolean | null;
   checkoutReadable: boolean | null;
+  linksReadable: boolean | null;
+  linkCreation: { attemptedAt: string; verifiedAt: string | null; http: number | null; category: string | null } | null;
   readError: string | null;
   checkoutCreationVerifiedAt: string | null;
   checkoutAttemptedAt: string | null;
@@ -98,6 +101,10 @@ const providerErrors: Record<string, string> = {
   provider_mixed_failures: 'Nenhum endpoint autorizou leitura',
   provider_ip_allowlist: 'Bloqueio de IP informado pela Pagar.me',
   provider_authentication: 'Falha de autenticação', provider_permission: 'Permissão insuficiente',
+  provider_invalid_key: 'Credencial inválida', provider_revoked_key: 'Credencial revogada',
+  provider_wrong_environment: 'Ambiente incompatível', gateway_wrong_environment: 'Ambiente incompatível',
+  gateway_encryption: 'Falha de criptografia',
+  database_unavailable: 'Banco de dados indisponível',
   provider_validation: 'Solicitação rejeitada pela Pagar.me', gateway_configuration: 'Erro de configuração do gateway',
   provider_rate_limit: 'Limite de requisições do provedor',
   provider_timeout: 'Tempo de resposta excedido', provider_dns: 'Falha de DNS',

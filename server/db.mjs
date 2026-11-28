@@ -16,9 +16,20 @@ export function makePool(connectionString) {
   }
   // Enforce certificate and hostname verification, including older Neon URLs.
   url.searchParams.set('sslmode', 'verify-full');
-  return new pg.Pool({
+  const pool = new pg.Pool({
     connectionString: url.href, enableChannelBinding: true, max: 4, connectionTimeoutMillis: 4500, idleTimeoutMillis: 10000
   });
+  pool.on('error', error => console.error('Falha na conexão ociosa PostgreSQL', { code: databaseErrorCode(error) }));
+  return pool;
+}
+
+export function databaseErrorCode(error) {
+  const code = error?.code;
+  if (['timeout exceeded when trying to connect','Connection terminated due to connection timeout','Connection terminated unexpectedly']
+    .includes(error?.message)) return 'PG_CONNECTION';
+  if (typeof code !== 'string') return undefined;
+  if (/^(08|28|53|57)[A-Z0-9]{3}$/.test(code) ||
+      ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND','EAI_AGAIN','42P01','42703','3F000'].includes(code)) return code;
 }
 
 export function createDatabase(pool) {

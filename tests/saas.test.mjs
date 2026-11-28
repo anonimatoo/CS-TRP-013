@@ -73,6 +73,46 @@ test('Contas individuais, isolamento, links V5 e diagnóstico em IPv4/IPv6', asy
   assert.equal((await add(a, liveKey, 'live')).status, 200);
   assert.equal((await activate(a, 'live')).status, 409);
 
+  const product = await call('/admin/product', { session: a, method: 'PUT', body: {
+    name: 'Produto da Loja A', description: 'Descrição', image: '/images/pc-gamer.webp', price: '150,00',
+    maxInstallments: 3, enabled: true, environment: 'test', operation: 'auth_only'
+  } });
+  assert.equal(product.status, 200);
+  const storefront = (await call('/checkout?lojista=' + storeA)).json;
+  assert.equal(storefront.publicKey, null);
+  assert.equal(storefront.hostedReady, true);
+  const purchase = { id: randomUUID(), merchantId: storeA, version: storefront.version,
+    gatewayVersion: storefront.gatewayVersion, installments: 3 };
+  const route = '/checkout/hosted?lojista=';
+  assert.equal((await post(route + storeB, purchase)).status, 409);
+  const buyerAttempts = await Promise.all([post(route + storeA, purchase), post(route + storeA, purchase)]);
+  assert.ok(buyerAttempts.every(response => response.status === 200));
+  assert.ok(buyerAttempts.some(response => response.json.checkoutUrl));
+  const creations = app.remote.calls.filter(entry => entry.method === 'POST' && entry.idempotency === purchase.id);
+  assert.equal(creations.length, 1);
+  assert.equal(creations[0].body.payment_settings.credit_card_settings.operation_type, 'auth_only');
+  assert.equal(creations[0].body.flow_settings.success_url, app.origin + '/?lojista=' + storeA + '&pedido=' + purchase.id);
+  const linkCreation = (await get('/gateway/test', a)).json.linkCreation;
+  assert.equal(linkCreation.http, 201);
+  assert.equal(linkCreation.category, null);
+  assert.ok(linkCreation.verifiedAt);
+  assert.equal((await call('/orders/' + purchase.id + '?lojista=' + storeB)).status, 404);
+
+  app.restart();
+  assert.equal((await get('/session', a)).status, 200);
+  assert.equal((await get('/session', b)).status, 200);
+  assert.equal((await call('/orders/' + purchase.id + '?lojista=' + storeA)).json.amount, 15000);
+  assert.equal((await get('/gateway/test', b)).json.enabled, true);
+
+  const newPassword = 'nova-senha-da-loja-a-2026';
+  const change = { currentPassword: credentials.password, newPassword };
+  assert.equal((await call('/admin/password?lojista=' + storeB, { session: a, method: 'PUT', body: change })).status, 403);
+  assert.equal((await call('/admin/password', { session: a, method: 'PUT', body: change })).status, 200);
+  assert.equal((await get('/session', resumed)).status, 401);
+  assert.equal((await get('/session', b)).status, 200);
+  assert.equal((await post('/merchant/login', credentials)).status, 401);
+  assert.equal((await post('/merchant/login', { ...credentials, password: newPassword })).status, 200);
+
   const input = { id: randomUUID(), name: 'Pedido de teste', price: '150,00', installments: 2 };
   assert.equal((await call('/admin/links/test', { session: a, method: 'POST', body: input, noCsrf: true })).status, 403);
   assert.equal((await post('/admin/links/live', input, a)).status, 409);
@@ -86,7 +126,7 @@ test('Contas individuais, isolamento, links V5 e diagnóstico em IPv4/IPv6', asy
   const second = await post('/admin/links/test', { ...input, id: randomUUID() }, b);
   assert.equal(second.status, 200);
   assert.notEqual(second.json.checkoutUrl, first.checkoutUrl);
-  const calls = app.remote.calls.filter(entry => entry.method === 'POST' && entry.route === '/paymentlinks');
+  const calls = app.remote.calls.filter(entry => entry.method === 'POST' && entry.route === '/paymentlinks' && entry.idempotency !== purchase.id);
   assert.deepEqual(calls.map(entry => entry.key), [firstKey, otherKey]);
   assert.ok(calls.every(entry => entry.hostname === 'sdx-api.pagar.me' && entry.body.cart_settings.items[0].amount === 15000 &&
     !entry.body.customer_settings && !entry.body.split_settings));
@@ -113,6 +153,8 @@ test('Contas individuais, isolamento, links V5 e diagnóstico em IPv4/IPv6', asy
   const stored = (await app.db.query(`SELECT * FROM cs_trp_013_v2.gateway WHERE merchant_id=$1 AND environment='test'`, [storeA])).rows[0];
   assert.notEqual(stored.secret, secondKey);
   assert.equal(gatewaySecret(app.config, stored), secondKey);
+  const untouched = (await app.db.query("SELECT * FROM cs_trp_013_v2.gateway WHERE merchant_id=$1 AND environment='test'", [storeB])).rows[0];
+  assert.equal(gatewaySecret(app.config, untouched), otherKey);
   assert.throws(() => gatewaySecret(app.config, { ...stored, merchant_id: storeB }));
 
   app.remote.networkDiagnostic = route => {
@@ -125,7 +167,7 @@ test('Contas individuais, isolamento, links V5 e diagnóstico em IPv4/IPv6', asy
   assert.deepEqual(diagnosis.observed, { ipv4: '192.0.2.10', ipv6: '2001:db8::10' });
   assert.deepEqual(diagnosis.configuredStaticIPs, ['192.0.2.10', '2001:db8::10']);
   assert.deepEqual(Object.values(diagnosis.checks).map(check => check.category),
-    ['provider_authentication','provider_permission','provider_unavailable','provider_ip_allowlist']);
+    ['provider_invalid_key','provider_permission','provider_unavailable','provider_ip_allowlist']);
   assert.equal((await post('/admin/gateway/test/disconnect', { confirmed: true }, a)).status, 200);
   assert.equal((await get('/gateway/test', a)).json.hasKey, false);
   assert.equal((await get('/gateway/test', b)).json.hasKey, true);
@@ -137,7 +179,9 @@ test('O provedor distingue timeout e HTTP de bloqueio de IP explicitamente ident
   const messages = [
     [401, 'IP address not allowed', 'provider_ip_allowlist'],
     [403, 'IP de origem não autorizado', 'provider_ip_allowlist'],
-    [403, 'This access is not allowed', 'provider_permission']
+    [403, 'This access is not allowed', 'provider_permission'],
+    [401, 'Secret key was revoked', 'provider_revoked_key'],
+    [401, 'Secret key belongs to a different environment', 'provider_wrong_environment']
   ];
   for (const [status, message, category] of messages) {
     const api = makePagarme(async () => Response.json({ message }, { status }));

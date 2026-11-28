@@ -46,7 +46,7 @@ test('Diagnóstico independente, acesso parcial e conciliação restrita dos lin
   assert.equal(added.json.runtime.livePaymentsAllowed, false);
   assert.equal(added.json.runtime.origin, app.origin);
   assert.deepEqual(added.json.endpointChecks, {
-    orders: { http: 401, category: 'provider_authentication' }, charges: { http: 401, category: 'provider_authentication' },
+    orders: { http: 401, category: 'provider_invalid_key' }, charges: { http: 401, category: 'provider_authentication' },
     hooks: { http: 200, category: null }, links: { http: 403, category: 'provider_permission' }
   });
   assert.match((await call('/admin/gateway/test/test', a, {})).json.message, /Acesso parcial/);
