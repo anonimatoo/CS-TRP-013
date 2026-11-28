@@ -1,6 +1,8 @@
 # CS TRP 013
 
-Checkout de cartão em português brasileiro para a venda de um PC Gamer. A página reúne os dados do comprador, o endereço de cobrança, as opções de parcelamento e o resumo do pedido. O comprador preenche o cartão no próprio checkout e escolhe crédito à vista ou parcelado, ou débito à vista. No topo, **CONECTAR CHAVE SK — PAGAR.ME / STONE** abre o acesso administrativo.
+A [auditoria do checkout Pagar.me V5](AUDITORIA-CHECKOUT.md) documenta o diagnóstico por endpoint, o registro de links da Dashboard, as regras de conciliação e a publicação. Esta versão aceita somente cartão de crédito em novas vendas. O histórico e o diagnóstico de débito continuam disponíveis.
+
+Checkout de cartão em português brasileiro para a venda de um PC Gamer. A página reúne os dados do comprador, o endereço de cobrança, as opções de parcelamento e o resumo do pedido. O comprador preenche o cartão no próprio checkout e escolhe crédito à vista ou parcelado, no checkout direto. No topo, **CONECTAR CHAVE SK — PAGAR.ME / STONE** abre o acesso administrativo.
 
 O frontend usa React, TypeScript e Vite. O backend Express roda em Node.js e é empacotado como Vercel Function. O Neon armazena as configurações, os preços autorizados, as sessões, os registros de pagamento e a fila de notificações.
 
@@ -46,14 +48,14 @@ npm run dev
 
 Confira se `DATABASE_URL` aponta para a base que você pretende atualizar. Depois da migração 006, use somente versões que consultem e alterem dados por lojista. Uma versão anterior consulta os registros sem esse filtro. Interrompa novas cobranças em uma contingência e preserve a base pós-migração para conciliar as transações efetuadas.
 
-Abra [http://localhost:5173](http://localhost:5173). O Vite encaminha `/api` para o Express na porta 3001. Para mudar a porta, ajuste também o proxy local em `vite.config.ts`. Para testar com a Pagar.me, registre o domínio HTTPS da prévia no painel do provedor.
+Abra [http://localhost:5173](http://localhost:5173). O Vite encaminha `/api` para o Express na porta 3001. Para mudar a porta da API, ajuste `PORT` no `.env.local`. Para mudar a porta web, ajuste `APP_ORIGIN`. Para testar com a Pagar.me, registre o domínio HTTPS da prévia no painel do provedor.
 
 ## Configuração pela interface
 
 1. Abra **CONECTAR CHAVE SK — PAGAR.ME / STONE** e entre com a senha administrativa. Selecione um lojista ou cadastre um nome comercial em **Adicionar lojista**. Em **Abrir checkout deste lojista**, obtenha a URL pública que inclui `?lojista=<UUID>`. A raiz continua servindo o lojista original.
 2. Informe a SK e use **ADICIONAR CHAVE** ou **SUBSTITUIR CHAVE SK**. A central identifica o ambiente pelo prefixo e mostra **Sandbox** para `sk_test_…` ou **Produção** para `sk_…`. O cadastro ou a troca pode ser feito separadamente da ativação das cobranças. O cadastro, o teste da conexão e a troca aceitam apenas a SK como dado de credencial.
 3. Use **TESTAR CONEXÃO** para verificar a leitura de pedidos, cobranças, webhooks e o acesso ao 3DS. Em **Modalidades e autenticação**, cadastre a PK da mesma conta e ambiente da SK e configure o crédito e a exigência de 3DS conforme a configuração comercial confirmada pela Pagar.me. Registre o domínio no painel Pagar.me para tokenização. A troca da SK pelo painel exige recadastrar a PK e revisar as modalidades.
-   - Antes de habilitar débito, obtenha a confirmação da Pagar.me e da adquirente para a conta Gateway e para o ambiente em uso. Registre a referência confirmada em `PAGARME_DEBIT_APPROVAL_TEST` ou `PAGARME_DEBIT_APPROVAL_LIVE`, depois informe a mesma referência no painel. Para novos lojistas, use o JSON `PAGARME_MERCHANT_DEBIT_APPROVALS`, indexado pelo UUID do lojista e pelo ambiente `test` ou `live`. O teste de conexão confirma acesso técnico e a referência documenta a confirmação comercial, que precisa ser obtida fora da aplicação. Mantenha 3DS ativo quando exigido pelo contrato. Desative essa opção para débito somente se a Pagar.me e a adquirente autorizarem débito pinless para a operação. [Débito Pagar.me](https://docs.pagar.me/docs/cart%C3%A3o-de-d%C3%A9bito) · [Manual 3DS](https://docs.pagar.me/docs/manual-integracao-3ds)
+   - O painel preserva o diagnóstico e o histórico do débito. Novos pagamentos aceitam somente crédito.
 4. Em **Configuração comercial**, defina o preço em reais, o limite de parcelas, a disponibilidade do produto, o ambiente do checkout e o modo de captura. Configure `MIN_PRICE_CENTS` e `MAX_PRICE_CENTS` de acordo com os limites do seu contrato. O preço inicial fica sem valor, o backend aplica a versão vigente e o comprador vê o total e as parcelas.
 5. Use **ATIVAR GATEWAY** para liberar pagamentos no ambiente escolhido. **DESATIVAR GATEWAY** bloqueia novas solicitações de compra; uma cobrança já enviada continua sob controle da Pagar.me. **DESCONECTAR CHAVE** apaga a credencial do aplicativo e requer reconexão para consultas remotas posteriores. O histórico local permanece disponível. Faça a revogação definitiva no painel Pagar.me após desconectar ou rotacionar.
 6. Use **FECHAR** para voltar ao checkout mantendo o formulário preenchido na página. Use **SAIR** para revogar a sessão atual. A sessão também expira automaticamente após quatro horas.
@@ -68,7 +70,7 @@ Na migração 006, pedidos antigos com conta verificável e igual à conta do ga
 
 ## Vercel e Neon
 
-Importe o repositório como projeto Vite na Vercel. Use a versão suportada do Node selecionada no projeto. O arquivo `vercel.json` define a build e encaminha as rotas de API, inclusive as aninhadas, à função Express. A branch `codex/cs-trp-013-multi-lojista` tem deploy automático por Git desativado. Use a CLI da Vercel com o projeto de homologação para produzir uma prévia. Após homologação e autorização do responsável, publique a produção de forma explícita. [Deploy pela branch](https://vercel.com/docs/git)
+Importe o repositório como projeto Vite na Vercel. Use a versão suportada do Node selecionada no projeto. O arquivo `vercel.json` define a build e encaminha as rotas de API, inclusive as aninhadas, à função Express. A branch `codex/cs-trp-013-checkout` tem deploy automático por Git desativado. Use a CLI da Vercel com o projeto de homologação para produzir uma prévia. Após homologação e autorização do responsável, publique a produção de forma explícita. [Deploy pela branch](https://vercel.com/docs/git)
 
 | Variável | Configuração |
 | --- | --- |

@@ -254,7 +254,8 @@ export function makeNotifications(db, config, transport = smtpTransport) {
       WHERE (o.merchant_id=$1 OR ($1::uuid IS NULL AND s.authorized AND NOT m.quarantined))
       AND ($2::text IS NULL OR o.environment=$2)
       AND ($3::text IS NULL OR o.payment_method=$3)
-      AND ($4::text IS NULL OR o.status=$4)
+      AND ($4::text IS NULL OR
+        (CASE WHEN o.status IN ('paid','captured') AND o.confirmed_at IS NULL THEN 'pending' ELSE o.status END)=$4)
       AND ($5::date IS NULL OR (COALESCE(o.confirmed_at,o.created_at) AT TIME ZONE 'America/Sao_Paulo')::date >= $5)
       AND ($6::date IS NULL OR (COALESCE(o.confirmed_at,o.created_at) AT TIME ZONE 'America/Sao_Paulo')::date <= $6)
       AND ($7::text IS NULL OR (COALESCE(o.confirmed_at,o.created_at) AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN

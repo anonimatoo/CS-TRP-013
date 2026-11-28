@@ -115,6 +115,29 @@ export function makePagarme(fetcher = fetch, { timeout = 8000 } = {}) {
   };
 }
 
+const accessRoutes = {
+  orders: '/orders?size=1', charges: '/charges?size=1', hooks: '/hooks?size=1', links: '/paymentlinks?per_page=1'
+};
+
+export async function inspectProviderAccess(pagarme, key) {
+  const results = await Promise.all(Object.entries(accessRoutes).map(async ([name, path]) => {
+    try {
+      const { http, data } = await pagarme(key, path);
+      const validLinks = name === 'links' && [data, data?.data].some(value => Array.isArray(value) ||
+        ['data','payment_links','paymentlinks','links','items','results'].some(field => Array.isArray(value?.[field])));
+      if (!validLinks && !Array.isArray(data?.data)) throw new ProviderError(http, 'provider_invalid_json');
+      return [name, { http, category: null, data }];
+    } catch (error) {
+      if (!(error instanceof ProviderError)) throw error;
+      return [name, { http: error.http, category: error.category }];
+    }
+  }));
+  return {
+    checks: Object.fromEntries(results.map(([name, { http, category }]) => [name, { http, category }])),
+    hooks: results[2][1].data?.data ?? []
+  };
+}
+
 export function providerId(value, prefix) {
   return typeof value === 'string' && new RegExp('^' + prefix + '_[A-Za-z0-9]{4,100}$').test(value) ? value : null;
 }
@@ -128,6 +151,10 @@ const paymentStatuses = new Set([
 function cleanRefusal(message) {
   if (typeof message !== 'string' || !/^[\p{L} .,;:!?()'-]{1,180}$/u.test(message)) return null;
   return message;
+}
+
+export function confirmedPaymentStatus(row) {
+  return ['paid','captured'].includes(row.status) && !row.confirmed_at ? 'pending' : row.status;
 }
 
 export function readPayment(charge, orderStatus) {

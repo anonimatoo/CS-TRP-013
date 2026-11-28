@@ -4,7 +4,7 @@ import { Activity, CircleDot, KeyRound, Power, RefreshCw, Unlink } from 'lucide-
 import { pagarmeKeyEnvironment } from '../../shared/validation.mjs';
 import { DebitDiagnostics } from '../components/DebitDiagnostics';
 import { Field, Loader } from '../components/UI';
-import { ApiError, api, merchantPath, dateTime, envLabel, explain, providerErrorLabel, type Environment, type Gateway as GatewayState, type Product } from '../services/api';
+import { ApiError, api, merchantPath, dateTime, envLabel, explain, providerErrorLabel, type EndpointChecks, type Environment, type Gateway as GatewayState, type Product } from '../services/api';
 
 type Action = 'add' | 'replace' | 'test' | 'activate' | 'disable' | 'disconnect' | 'cards';
 type Pending = 'activate' | 'disconnect';
@@ -22,6 +22,7 @@ interface Props {
 
 export function Gateway({ csrf, merchant, env, product, onCommercialSettings, onEnvironmentChange, onChange, onExpired }: Props) {
   const [configuration, setConfiguration] = useState<GatewayState>();
+  const [attemptChecks, setAttemptChecks] = useState<EndpointChecks>();
   const [retry, setRetry] = useState(0);
   const [cardSettings, setCardSettings] = useState({
     publicKey: '', creditEnabled: true, debitEnabled: false, debitAuthorizationReference: '',
@@ -37,7 +38,7 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
   useEffect(() => {
     if (!gateway) return;
     setCardSettings({
-      publicKey: gateway.publicKey ?? '', creditEnabled: gateway.creditEnabled, debitEnabled: gateway.debitEnabled,
+      publicKey: gateway.publicKey ?? '', creditEnabled: gateway.creditEnabled, debitEnabled: false,
       debitAuthorizationReference: gateway.debitAuthorizationReference ?? '',
       creditRequires3ds: gateway.creditRequires3ds, debitRequires3ds: gateway.debitRequires3ds
     });
@@ -45,10 +46,15 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
 
   const detected = pagarmeKeyEnvironment(key);
   const changing = busy !== '' && busy !== 'loading';
+  const directActivation = Boolean(gateway?.publicKey && gateway.checkoutReadable !== false);
+  const hostedActivation = Boolean(gateway?.account && !gateway.endpointChecks?.links?.category);
+  const canActivate = directActivation || hostedActivation;
+  const endpointLabels: Record<string, string> = { orders: 'Pedidos', charges: 'Cobranças', hooks: 'Webhooks', links: 'Links de pagamento' };
 
   useEffect(() => {
     let current = true;
     setBusy('loading');
+    setAttemptChecks(undefined);
     setFeedback({ error: false, text: '' });
     setPending('');
     setConfirmed(false);
@@ -79,6 +85,7 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
       return;
     }
     setBusy(action);
+    setAttemptChecks(undefined);
     setFeedback({ error: false, text: '' });
     const body = keyAction ? { secret: key } : action === 'cards' ? cardSettings : { confirmed };
     if (keyAction) setKey('');
@@ -92,13 +99,14 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
         add: 'Secret Key cadastrada e validada.',
         replace: 'Chave substituída. Revogue a chave anterior no painel oficial da Pagar.me.',
         cards: 'Configurações de cartão salvas.',
-        test: [result.message, result.threeDS === true ? 'Conexão com 3DS confirmada.' : result.threeDS === false ? '3DS indisponível para esta credencial.' : ''].filter(Boolean).join(' '),
+        test: [result.message, result.threeDS === true ? 'Token 3DS Stone emitido.' : result.threeDS === false ? '3DS indisponível para esta credencial.' : ''].filter(Boolean).join(' '),
         activate: 'Gateway ativado para novas vendas.',
         disable: 'Gateway desativado. A consulta a transações anteriores continua disponível.',
         disconnect: 'Credencial removida. Para revogá-la definitivamente, acesse o painel oficial da Pagar.me.'
       };
       setFeedback({ error: action === 'test' && !result.connected, text: messages[action] });
     } catch (failure) {
+      if (failure instanceof ApiError) setAttemptChecks(failure.endpointChecks);
       if (failure instanceof ApiError && failure.status === 401) onExpired();
       else setFeedback({ error: true, text: explain(failure) +
         (failure instanceof ApiError && failure.http ? ' HTTP ' + failure.http + '.' : '') +
@@ -128,17 +136,27 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
       <dl className="gateway-facts">
         <div><dt>Conta Pagar.me</dt><dd>{gateway.account ?? 'A verificar'}</dd></div>
         <div><dt>Chave cadastrada</dt><dd>{gateway.hasKey ? 'Sim' : 'Não'}</dd></div>
-        <div><dt>Autenticação</dt><dd>{gateway.authenticated === null ? 'A verificar' : gateway.authenticated ? 'Confirmada' : 'Recusada'}</dd></div>
+        <div><dt>Autenticação</dt><dd>{gateway.authenticated === null ? 'A verificar' : gateway.authenticated ? 'Confirmada em uma ou mais rotas' : 'Recusada nas rotas consultadas'}</dd></div>
         <div><dt>Leitura de pedidos</dt><dd>{gateway.checkoutReadable === null ? 'A verificar' : gateway.checkoutReadable ? 'Confirmada' : 'Acesso recusado'}</dd></div>
         <div><dt>Processamento</dt><dd>{gateway.activationBlock ? 'Bloqueado no servidor' : gateway.enabled ? 'Ativado' : 'Desativado'}</dd></div>
         <div><dt>Última atualização</dt><dd>{dateTime(gateway.updatedAt)}</dd></div>
         <div><dt>Último teste</dt><dd>{dateTime(gateway.testedAt)}</dd></div>
-        <div><dt>HTTP do teste de leitura</dt><dd>{gateway.http ?? '—'}</dd></div>
+        <div><dt>Pagamentos reais no servidor</dt><dd>{gateway.runtime?.livePaymentsAllowed ? 'Permitidos' : 'Bloqueados'}</dd></div>
+        {gateway.runtime && <div><dt>Origem efetiva</dt><dd>{gateway.runtime.origin}{gateway.runtime.apiPort ? ' · API ' + gateway.runtime.apiPort : ''}</dd></div>}
+        <div><dt>Habilitação comercial</dt><dd>Confirmação junto à Pagar.me</dd></div>
+        {attemptChecks && <div><dt>Diagnóstico</dt><dd>Última tentativa de cadastrar ou substituir a chave</dd></div>}
+        {Object.entries(attemptChecks ?? gateway.endpointChecks ?? {}).map(([route, check]) =>
+          <div key={route}><dt>{endpointLabels[route] ?? route}</dt>
+            <dd>{check.http !== null && 'HTTP ' + check.http + ' · '}{check.category ? providerErrorLabel(check.category) : 'Leitura confirmada'}</dd></div>)}
+
       </dl>
       {gateway.webhookUrl && <details><summary>URL privada do webhook</summary><code className="wrap-url">{gateway.webhookUrl}</code></details>}
       {gateway.message && <p className="notice info">{gateway.message}</p>}
       {gateway.activationBlock && <p className="notice info">{gateway.activationBlock}</p>}
-      {!gateway.activationBlock && gateway.connected && !gateway.enabled && <p className="notice info">Para liberar o pagamento em {envLabel(env)}, use <strong>ATIVAR GATEWAY</strong> e confirme.</p>}
+      {!gateway.activationBlock && gateway.connected && !gateway.enabled && <p className="notice info">
+        {canActivate ? <>Para liberar o pagamento em {envLabel(env)}, use <strong>ATIVAR GATEWAY</strong> e confirme.</> :
+          'Para links via API, vincule a conta e obtenha acesso à leitura de links. Para checkout direto, cadastre a PK da conta e confirme a leitura de pedidos.'}
+      </p>}
       {product && (product.environment !== env || !product.enabled || !product.amount) && <div className="notice info">
         {product.environment !== env && <p>O checkout usa <strong>{envLabel(product.environment)}</strong>. Selecione {envLabel(env)} em <strong>Ambiente do checkout</strong> para usar este gateway na venda.</p>}
         {!product.amount && <p>Informe o valor da venda.</p>}
@@ -156,7 +174,7 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
         <button className="button primary" type={gateway.hasKey ? 'button' : 'submit'} disabled={!!busy || gateway.hasKey}><KeyRound size={17} /> ADICIONAR CHAVE</button>
         <button className="button dark" type="button" disabled={!!busy || !gateway.hasKey} onClick={() => void act('test')}><Activity size={17} /> TESTAR CONEXÃO</button>
         <button className="button secondary" type={gateway.hasKey ? 'submit' : 'button'} disabled={!!busy || !gateway.hasKey}><RefreshCw size={17} /> SUBSTITUIR CHAVE SK</button>
-        <button className="button secondary" type="button" disabled={!!busy || !gateway.connected || (!gateway.publicKey && !gateway.account) || gateway.enabled || Boolean(gateway.activationBlock)} onClick={() => { setPending('activate'); setConfirmed(false); }}><Power size={17} /> ATIVAR GATEWAY</button>
+        <button className="button secondary" type="button" disabled={!!busy || !gateway.connected || !canActivate || gateway.enabled || Boolean(gateway.activationBlock)} onClick={() => { setPending('activate'); setConfirmed(false); }}><Power size={17} /> ATIVAR GATEWAY</button>
         <button className="button secondary" type="button" disabled={!!busy || !gateway.enabled} onClick={() => void act('disable')}><Power size={17} /> DESATIVAR GATEWAY</button>
         <button className="button danger" type="button" disabled={!!busy || !gateway.hasKey} onClick={() => { setPending('disconnect'); setConfirmed(false); }}><Unlink size={17} /> DESCONECTAR CHAVE</button>
       </div>}
@@ -168,20 +186,13 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
       <div className="fields two">
         <label><input type="checkbox" disabled={!!busy} checked={cardSettings.creditEnabled}
           onChange={event => setCardSettings({ ...cardSettings, creditEnabled: event.target.checked })} /> Ativar cartão de crédito</label>
-        <label><input type="checkbox" disabled={!!busy || !gateway.debitApprovalConfigured} checked={cardSettings.debitEnabled}
-          onChange={event => setCardSettings({ ...cardSettings, debitEnabled: event.target.checked })} /> Ativar cartão de débito</label>
         <label><input type="checkbox" disabled={!!busy} checked={cardSettings.creditRequires3ds}
           onChange={event => setCardSettings({ ...cardSettings, creditRequires3ds: event.target.checked })} /> Exigir 3DS no crédito</label>
-        <label><input type="checkbox" disabled={!!busy} checked={cardSettings.debitRequires3ds}
-          onChange={event => setCardSettings({ ...cardSettings, debitRequires3ds: event.target.checked })} /> Exigir 3DS no débito</label>
       </div>
-      {cardSettings.debitEnabled && <Field label="Referência da habilitação do débito pela Pagar.me e adquirente"
-        required maxLength={120} value={cardSettings.debitAuthorizationReference} disabled={!!busy}
-        onChange={event => setCardSettings({ ...cardSettings, debitAuthorizationReference: event.target.value })} />}
-      <p className="help">Confira na Pagar.me as modalidades da conta e a exigência de 3DS antes de salvar.</p>
+      <p className="help">A PK é usada apenas no checkout direto. Links hospedados usam a SK no servidor. Confirme as condições comerciais com a Pagar.me.</p>
       <dl className="gateway-facts">
-        <div><dt>Crédito no checkout</dt><dd>{gateway.enabled && !gateway.activationBlock && gateway.available.credit_card ? 'Disponível' : 'Indisponível'}</dd></div>
-        <div><dt>Débito no checkout</dt><dd>{gateway.enabled && !gateway.activationBlock && gateway.available.debit_card ? 'Disponível' : 'Indisponível'}</dd></div>
+        <div><dt>Crédito no checkout</dt><dd>{gateway.enabled && !gateway.activationBlock && gateway.checkoutReadable !== false && gateway.available.credit_card ? 'Disponível' : 'Indisponível'}</dd></div>
+
       </dl>
       <button className="button secondary" disabled={!!busy || !gateway.connected}>Salvar modalidades</button>
     </form>}
@@ -192,8 +203,8 @@ export function Gateway({ csrf, merchant, env, product, onCommercialSettings, on
       csrf={csrf} merchant={merchant} env={env} disabled={!!busy} />}
     {gateway && pending && <div className="confirmation">
       <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /> {pending === 'activate'
-        ? (env === 'live' ? 'Confirmei que a conta está habilitada para cobranças diretas na Pagar.me e autorizo cobranças reais neste checkout.'
-          : 'Confirmei que a conta está habilitada para cobranças diretas na Pagar.me.')
+        ? (env === 'live' ? 'Confirmei que a conta está habilitada para a modalidade selecionada na Pagar.me e autorizo cobranças reais neste checkout.'
+          : 'Confirmei que a conta está habilitada para a modalidade selecionada na Pagar.me.')
         : 'Confirmo a remoção da chave deste sistema. Revogarei a chave no painel oficial da Pagar.me.'}</label>
       <div><button className="button secondary" type="button" onClick={() => setPending('')}>Voltar</button>
         <button className={'button ' + (pending === 'disconnect' ? 'danger' : 'primary')} disabled={!confirmed || !!busy} type="button" onClick={() => void act(pending)}>{busy && <Loader />} Confirmar</button></div>

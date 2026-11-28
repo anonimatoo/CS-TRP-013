@@ -10,7 +10,7 @@ import helmet from 'helmet';
 import { z } from 'zod';
 import { audit, one } from './db.mjs';
 import { bindGatewayAccount, environment, gatewayRow, gatewaySecret, makeGateway } from './gateway.mjs';
-import { makePagarme, ProviderError, providerId } from './pagarme.mjs';
+import { confirmedPaymentStatus, makePagarme, ProviderError, providerId } from './pagarme.mjs';
 import { makePayments, payment, productRow, publicOrder } from './payments.mjs';
 import { equalSecret, HttpError, makeSecurity } from './security.mjs';
 import { parseBrl, states } from '../shared/validation.mjs';
@@ -50,8 +50,8 @@ const csvCell = value => {
   return '"' + safe.replaceAll('"', '""') + '"';
 };
 
-function adminOrder({ checkout_url, telegram_payment, ...row }) {
-  return { ...row, has_checkout_url: Boolean(checkout_url) };
+function adminOrder({ checkout_url, dashboard_link_url, telegram_payment, ...row }) {
+  return { ...row, status: confirmedPaymentStatus(row), has_checkout_url: Boolean(checkout_url) };
 }
 
 export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetch, stoneFetch = fetch, mailTransport, telegramFetch, ipFetch = fetch, runLocalNotifications = false }) {
@@ -92,9 +92,9 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     const merchant = await publicMerchant(req);
     const product = await productRow(db, merchant.id);
     const current = await gatewayRow(db, merchant.id, product.environment);
-    const ready = Boolean(product.enabled && product.amount && current.enabled && current.last_ok && current.secret &&
+    const ready = Boolean(product.enabled && product.amount && current.enabled && current.last_ok && current.checkout_readable !== false && current.secret &&
       (current.environment !== 'live' || config.allowLive));
-    const methods = cardAvailability(current, config);
+    const methods = { ...cardAvailability(current, config), debit_card: false };
     res.json({ ...safeShop(product), ready: ready && Object.values(methods).some(Boolean),
       methods: ready ? methods : { credit_card: false, debit_card: false },
       publicKey: ready ? current.public_key : null, gatewayVersion: current.version,
@@ -126,7 +126,7 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     validateCheckoutMerchant(input, merchant);
     const product = await productRow(db, merchant.id);
     const row = await gatewayRow(db, merchant.id, product.environment);
-    if (!product.enabled || !product.amount || !row.enabled || !row.last_ok || !row.secret ||
+    if (input.method !== 'credit_card' || !product.enabled || !product.amount || !row.enabled || !row.last_ok || row.checkout_readable === false || !row.secret ||
         (row.environment === 'live' && !config.allowLive) || !cardAvailability(row, config)[input.method] ||
         !requires3ds(row, input.method) || input.version !== product.version || input.gatewayVersion !== row.version) {
       throw new HttpError(409, 'A autenticação não está disponível para este checkout.', { safeToRetry: true });
@@ -146,7 +146,8 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     const payments = scopedPayments(await publicMerchant(req));
     const row = await payments.get(parse(uuidParam, req.params.id, 'Referência inválida.'));
     if (!row) throw new HttpError(404, 'Pedido não encontrado.');
-    res.json(publicOrder(await payments.status(row)));
+    const receipt = publicOrder(await payments.status(row));
+    res.json(row.environment === 'live' && !config.allowLive ? { ...receipt, checkoutUrl: null } : receipt);
   });
 
   app.post('/api/hooks/pagarme/:secret', async (req, res, next) => {
@@ -184,7 +185,7 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     const merchant = await merchantRow(db, req.params.merchant);
     const id = parse(uuidParam, req.params.id, 'Referência inválida.');
     const row = await scopedPayments(merchant).get(id);
-    const url = row?.hosted_checkout && row.price_version === null && publicOrder(row).checkoutUrl;
+    const url = row?.hosted_checkout && row.price_version === null && (row.environment !== 'live' || config.allowLive) && publicOrder(row).checkoutUrl;
     if (!url) throw new HttpError(404, 'Link de pagamento indisponível ou expirado.');
     res.redirect(302, url);
   });
@@ -324,7 +325,7 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     const env = parse(environment, req.params.env, 'Ambiente inválido.');
     const input = parse(z.object({
       id: uuidParam, name: z.string().trim().min(1).max(100), price: z.string().max(30),
-      installments: z.number().int().min(1).max(24)
+      installments: z.number().int().min(1).max(24), dashboardUrl: z.string().trim().max(2048).optional()
     }).strict(), req.body, 'Revise o valor, a descrição e as parcelas.');
     const amount = parseBrl(input.price);
     if (!amount || amount < config.min || amount > config.max || input.installments > amount) {
@@ -344,8 +345,9 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
 
   function linkInfo(row) {
     const { checkoutUrl, ...receipt } = publicOrder(row);
-    return { ...receipt, name: row.product_name,
-      checkoutUrl: checkoutUrl ? '/api/pay/' + row.merchant_id + '/' + row.id : null };
+    return { ...receipt, name: row.product_name, source: row.dashboard_link_url ? 'dashboard' : 'api',
+      submittedUrl: row.dashboard_link_url, orderCorrelation: row.dashboard_order_correlation, reconciliationError: row.reconciliation_error ?? null,
+      checkoutUrl: checkoutUrl && (row.environment !== 'live' || config.allowLive) ? '/api/pay/' + row.merchant_id + '/' + row.id : null };
   }
 
   app.get('/api/admin/gateway/:env', async (req, res) => {
@@ -391,10 +393,11 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
   app.get('/api/admin/summary/:env', async (req, res) => {
     const env = parse(environment, req.params.env, 'Ambiente inválido.');
     const row = await one(db, `SELECT count(*)::int AS total,
-      count(*) FILTER (WHERE status IN ('paid','captured'))::int AS sales,
-      COALESCE(sum(COALESCE(actual_paid,amount)) FILTER (WHERE status IN ('paid','captured')),0) AS approved,
+      count(*) FILTER (WHERE status IN ('paid','captured') AND confirmed_at IS NOT NULL)::int AS sales,
+      COALESCE(sum(COALESCE(actual_paid,amount)) FILTER (WHERE status IN ('paid','captured') AND confirmed_at IS NOT NULL),0) AS approved,
       count(*) FILTER (WHERE status='declined')::int AS declined,
-      count(*) FILTER (WHERE status IN ('pending','processing','review','authorized','communication_error'))::int AS pending,
+      count(*) FILTER (WHERE status IN ('pending','processing','review','authorized','communication_error') OR
+        (status IN ('paid','captured') AND confirmed_at IS NULL))::int AS pending,
       count(*) FILTER (WHERE status IN ('canceled','refunded'))::int AS canceled
       FROM cs_trp_013_v2.orders WHERE environment=$1 AND merchant_id=$2`, [env,res.locals.merchant.id]);
     res.json(row);
@@ -409,7 +412,9 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
 
   app.get('/api/admin/report/:env', async (req, res) => {
     const env = parse(environment, req.params.env, 'Ambiente inválido.');
-    const { rows } = await db.query(`SELECT id,created_at,amount,installments,status,checkout_provider_id,provider_order,provider_charge,
+    const { rows } = await db.query(`SELECT id,created_at,amount,installments,
+      CASE WHEN status IN ('paid','captured') AND confirmed_at IS NULL THEN 'pending' ELSE status END AS status,
+      checkout_provider_id,provider_order,provider_charge,
       refusal_code,refusal_reason,payment_method,authorized_amount,provider_transaction,authentication_status FROM cs_trp_013_v2.orders WHERE environment=$1 AND merchant_id=$2 ORDER BY created_at DESC LIMIT 10001`, [env, res.locals.merchant.id]);
     if (rows.length > 10000) throw new HttpError(422, 'O volume excede o limite de exportação de 10.000 registros.');
     const heading = ['Pedido','Data UTC','Valor centavos','Parcelas','Status','Checkout Pagar.me','Pedido Pagar.me','Cobrança Pagar.me','Código','Motivo','Modalidade','Autorizado em centavos','Transação Pagar.me','Autenticação'];
@@ -421,7 +426,9 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
     const row = await res.locals.payments.get(id);
     if (!row) throw new HttpError(404, 'Pedido não encontrado.');
     const { rows } = await db.query('SELECT * FROM cs_trp_013_v2.transactions WHERE order_id=$1 AND merchant_id=$2 ORDER BY id DESC', [id, res.locals.merchant.id]);
-    res.json({ row: adminOrder(row), events: rows });
+    res.json({ row: adminOrder(row), events: rows.map(event => ({
+      ...event, status: confirmedPaymentStatus({ ...event, confirmed_at: row.confirmed_at })
+    })) });
   });
 
   app.post('/api/admin/orders/:id/:action', security.limit('sales-operations', 35, 60), async (req, res) => {
@@ -438,7 +445,17 @@ export function createApp({ db, config, pagarme = makePagarme(), viaFetch = fetc
   app.use((_req, _res, next) => next(new HttpError(404, 'Rota inexistente.')));
   app.use((error, _req, res, _next) => {
     if (error instanceof HttpError) return res.status(error.status).json({ message: error.message, ...error.data });
-    if (error instanceof ProviderError) return res.status(502).json({ message: 'A Pagar.me não concluiu a consulta. Concilie antes de repetir.', http: error.http, category: error.category });
+    if (error instanceof ProviderError) {
+      const messages = {
+        provider_authentication: 'A Pagar.me recusou a autenticação nesta rota.',
+        provider_permission: 'A Pagar.me negou acesso a esta rota. Confirme a permissão da conta.',
+        provider_rate_limit: 'A Pagar.me limitou as requisições. Aguarde antes de repetir.',
+        provider_unavailable: 'A Pagar.me está temporariamente indisponível.',
+        provider_ip_allowlist: 'A Pagar.me informou bloqueio do endereço IP de saída.'
+      };
+      return res.status(502).json({ message: messages[error.category] ?? 'A Pagar.me não concluiu a consulta. Concilie antes de repetir.',
+        http: error.http, category: error.category });
+    }
     if (error.type === 'entity.too.large') return res.status(413).json({ message: 'Solicitação muito grande.' });
     if (error.type === 'entity.parse.failed') return res.status(400).json({ message: 'JSON inválido.' });
     console.error('Falha interna CS TRP 013', { type: error.constructor?.name, code: /^[A-Z0-9]{5}$/.test(error.code ?? '') ? error.code : undefined });

@@ -1,3 +1,4 @@
+import { localEnvironment } from '../server/local-env.mjs';
 import { readFile, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -32,7 +33,7 @@ export async function migrate(db) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const pool = makePool(process.env.DATABASE_URL);
+  const pool = makePool(localEnvironment().DATABASE_URL);
   const db = createDatabase(pool);
   try {
     if (!['inspect','migrate'].includes(process.argv[2])) throw new Error('Use inspect ou migrate.');

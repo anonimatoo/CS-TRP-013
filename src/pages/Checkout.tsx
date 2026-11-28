@@ -2,7 +2,7 @@ import { authenticateCard, tokenizeCard } from '../services/cards';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { BadgeCheck, Barcode, Check, CreditCard, Hash, Headset, Info, Laptop, LockKeyhole, Mail, MapPin, Phone, Search, Settings, ShieldCheck, Truck, UserRound } from 'lucide-react';
 import { digits, states, validCpf } from '../../shared/validation.mjs';
-import { ApiError, api, merchantPath, storefrontMerchant, brl, explain, providerErrorLabel, statusLabel, type CardMethod, type Product, type Receipt } from '../services/api';
+import { ApiError, api, merchantPath, storefrontMerchant, brl, explain, providerErrorLabel, statusLabel, type Product, type Receipt } from '../services/api';
 import { Field, Loader, SectionHeading } from '../components/UI';
 
 const defaultProduct = {
@@ -57,8 +57,7 @@ export function Checkout({ onAdmin, product, loadError, refresh }: {
 }) {
   const shop: Product = product ?? defaultProduct;
   const [buyer, setBuyer] = useState(emptyBuyer);
-  const [selectedMethod, setSelectedMethod] = useState<CardMethod>('credit_card');
-  const method = shop.methods?.[selectedMethod] ? selectedMethod : shop.methods?.credit_card ? 'credit_card' : shop.methods?.debit_card ? 'debit_card' : 'credit_card';
+  const method = 'credit_card' as const;
   const methodContainer = useRef<HTMLDivElement>(null);
   const challengeContainer = useRef<HTMLDivElement>(null);
   const cardFields = useRef<HTMLFieldSetElement>(null);
@@ -188,7 +187,7 @@ export function Checkout({ onAdmin, product, loadError, refresh }: {
       setMissing(false);
       setStatusError(false);
       const result = await api<Receipt>(merchantPath('/orders', storefrontMerchant()), { method: 'POST', body: {
-        id, ...request, installments: method === 'debit_card' ? 1 : Math.min(installments, count), buyer, cardToken, authentication
+        id, ...request, installments: Math.min(installments, count), buyer, cardToken, authentication
       } });
       setReceipt(result);
 
@@ -265,18 +264,10 @@ export function Checkout({ onAdmin, product, loadError, refresh }: {
               <SectionHeading icon={CreditCard} title="Pagamento" />
               <div className="brands" aria-label="Bandeiras sujeitas à habilitação da conta"><span className="visa">VISA</span><span className="mastercard" aria-label="Mastercard" /><span className="elo">elo</span><span className="amex">AMEX</span><span className="hiper">Hipercard</span></div>
             </div>
-            <fieldset className="card-methods" disabled={busy || (saved && !missing)}>
-              <legend>Forma de pagamento</legend>
-              {(['credit_card', 'debit_card'] as const).map(option => <label key={option}>
-                <input type="radio" name="payment-method" value={option} checked={Boolean(shop.methods?.[option] && method === option)}
-                  disabled={!shop.methods?.[option]} onChange={() => setSelectedMethod(option)} />
-                {option === 'credit_card' ? 'Cartão de crédito' : 'Cartão de débito'}
-                {!shop.methods?.[option] && <small>Indisponível</small>}
-              </label>)}
-            </fieldset>
-            {method === 'credit_card' ? <label className="field">Parcelamento <select aria-label="Parcelamento" disabled={busy || (saved && !missing) || !shop.amount} value={Math.min(installments, count)} onChange={e => setInstallments(Number(e.target.value))}>
+            <p>Cartão de crédito</p>
+            <label className="field">Parcelamento <select aria-label="Parcelamento" disabled={busy || (saved && !missing) || !shop.amount} value={Math.min(installments, count)} onChange={e => setInstallments(Number(e.target.value))}>
               {shop.amount ? Array.from({ length: count }, (_, index) => <option key={index} value={index + 1}>{index === 0 ? 'À vista · ' + brl(shop.amount!) : installmentsLabel(shop.amount!, index + 1)}</option>) : <option value={1}>Aguardando valor da venda</option>}
-            </select></label> : shop.methods?.debit_card && <p>À vista · {brl(shop.amount!)}</p>}
+            </select></label>
             <fieldset ref={cardFields} className="card-entry fields two" disabled={!shop.ready || busy || (saved && !missing)}>
               <legend>Dados do cartão</legend>
               <Field label="Número do cartão" data-card-field="number" inputMode="numeric" autoComplete="cc-number" maxLength={24} required />

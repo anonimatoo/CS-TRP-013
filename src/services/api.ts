@@ -44,8 +44,12 @@ export interface Receipt {
   newPurchaseAllowed: boolean;
 }
 
+export type EndpointChecks = Record<string, { http: number | null; category: string | null }>;
+
 export interface Gateway {
   account?: string | null;
+  endpointChecks?: EndpointChecks;
+  runtime?: { production: boolean; livePaymentsAllowed: boolean; origin: string; apiPort: number | null };
   webhookUrl?: string;
   environment: Environment;
   hasKey: boolean;
@@ -88,6 +92,10 @@ export const reconciliations: Record<string, string> = {
   closed_without_order: 'Link encerrado sem pedido', rejected: 'Criação rejeitada pelo provedor'
 };
 const providerErrors: Record<string, string> = {
+  dashboard_link_mismatch: 'Link da Dashboard divergente das condições do pedido',
+  dashboard_link_already_used: 'Link da Dashboard já associado',
+  dashboard_order_unverified: 'Referência do pedido não conciliada',
+  provider_mixed_failures: 'Nenhum endpoint autorizou leitura',
   provider_ip_allowlist: 'Bloqueio de IP informado pela Pagar.me',
   provider_authentication: 'Falha de autenticação', provider_permission: 'Permissão insuficiente',
   provider_validation: 'Solicitação rejeitada pela Pagar.me', gateway_configuration: 'Erro de configuração do gateway',
@@ -120,7 +128,7 @@ export const dateTime = (date: string | null) => date
 export const envLabel = (env: Environment) => env === 'test' ? 'Sandbox' : 'Produção';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public http?: number, public safeToRetry = false, public category?: string) { super(message); }
+  constructor(public status: number, message: string, public http?: number, public safeToRetry = false, public category?: string, public endpointChecks?: EndpointChecks) { super(message); }
 }
 export const explain = (error: unknown) => error instanceof ApiError ? error.message : 'Falha de comunicação. Tente novamente.';
 
@@ -138,6 +146,6 @@ export async function api<T>(path: string, options?: { method?: 'POST' | 'PUT'; 
     window.dispatchEvent(new Event(adminSessionExpired));
   }
   if (!response.ok || data === null) throw new ApiError(response.status, data?.message ?? 'Serviço indisponível.', data?.http,
-    data?.safeToRetry === true, data?.category);
+    data?.safeToRetry === true, data?.category, data?.endpointChecks);
   return data as T;
 }

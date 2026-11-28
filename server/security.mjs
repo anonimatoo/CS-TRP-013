@@ -1,3 +1,4 @@
+import { localPort } from './local-env.mjs';
 import { isIP } from 'node:net';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { one } from './db.mjs';
@@ -36,7 +37,8 @@ export function configFromEnv(env = process.env) {
   if (env.CRON_SECRET && env.CRON_SECRET.length < 32) throw new Error('CRON_SECRET precisa ter pelo menos 32 caracteres.');
   const merchantDebitApprovals = JSON.parse(env.PAGARME_MERCHANT_DEBIT_APPROVALS || '{}');
   return { password, sessionSecret, encryptionKey, webhookSecret, origin: origin.origin, production, min, max,
-    allowLive: env.ALLOW_LIVE_PAYMENTS === 'true',
+    allowLive: env.ALLOW_LIVE_PAYMENTS?.trim().toLowerCase() === 'true',
+    apiPort: production ? null : localPort(env.PORT, 3001),
     debitApproval: { test: env.PAGARME_DEBIT_APPROVAL_TEST, live: env.PAGARME_DEBIT_APPROVAL_LIVE },
     merchantDebitApprovals,
     staticEgressIPs: (env.PAGARME_STATIC_EGRESS_IPS ?? '').split(',').map(ip => ip.trim()).filter(ip => isIP(ip)),

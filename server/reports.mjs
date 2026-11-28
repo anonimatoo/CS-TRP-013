@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { confirmedPaymentStatus } from './pagarme.mjs';
 
 export const methodName = method => ({ credit_card: 'Cartão de crédito', debit_card: 'Cartão de débito' })[method] ?? '—';
 export const money = cents => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(cents / 100);
@@ -10,7 +11,7 @@ export function financialRow(row, merchantName) {
     transaction: row.provider_transaction, confirmedAt: row.confirmed_at, product: row.product_name,
     gross: row.amount, method: row.payment_method, brand: row.card_brand,
     installments: row.installments, fee: row.fee_amount, net: row.net_amount,
-    status: row.status, environment: row.environment
+    status: confirmedPaymentStatus(row), environment: row.environment
   };
 }
 

@@ -8,14 +8,14 @@
   },
   "scripts": {
     "dev": "concurrently -k \"npm:dev:api\" \"npm:dev:web\"",
-    "dev:api": "node --watch --env-file-if-exists=.env.local server/index.mjs",
+    "dev:api": "node --watch server/index.mjs",
     "dev:web": "vite --host ::",
     "check": "node scripts/check.mjs && tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "test": "node --test",
     "test:browser": "node tests/browser.mjs",
-    "db:inspect": "node --env-file-if-exists=.env.local scripts/db.mjs inspect",
-    "db:migrate": "node --env-file-if-exists=.env.local scripts/db.mjs migrate",
+    "db:inspect": "node scripts/db.mjs inspect",
+    "db:migrate": "node scripts/db.mjs migrate",
     "verify:services": "node --env-file-if-exists=.env.local scripts/verify-services.mjs",
     "test:debit:sandbox": "node --env-file-if-exists=.env.local scripts/debit-sandbox.mjs"
   },

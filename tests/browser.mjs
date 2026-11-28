@@ -63,8 +63,6 @@ try {
   await debitDiagnostics.getByText('A amostra não contém operações de débito identificáveis.', { exact: true }).waitFor();
   async function configureCards() {
     await modal.getByLabel('Chave pública (PK) da conta').fill('pk_test_fixture123');
-    await modal.getByRole('checkbox', { name: 'Ativar cartão de débito' }).check();
-    await modal.getByLabel('Referência da habilitação do débito pela Pagar.me e adquirente').fill('sandbox-approved-reference');
     await modal.getByRole('button', { name: 'Salvar modalidades' }).click();
     await modal.getByText('Configurações de cartão salvas.').waitFor();
     await modal.getByRole('button', { name: 'ATIVAR GATEWAY', exact: true }).click();
@@ -131,14 +129,12 @@ try {
   await page.getByText('Pagamento aprovado', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Nova compra' }).click();
   await fillBuyer();
-  await page.getByRole('radio', { name: 'Cartão de débito' }).check();
-  assert.equal(await page.getByLabel('Parcelamento').count(), 0);
-  await page.getByText('À vista · R$ 2.999,99', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('radio', { name: 'Cartão de débito' }).count(), 0);
   await fillCard();
   token = 'token_declined';
   await finalizePayment.click();
   await page.getByText('Pagamento recusado', { exact: true }).waitFor();
-  assert.equal(app.remote.calls.findLast(call => call.method === 'POST' && call.route === '/orders').body.payments[0].payment_method, 'debit_card');
+  assert.equal(app.remote.calls.findLast(call => call.method === 'POST' && call.route === '/orders').body.payments[0].payment_method, 'credit_card');
   await page.getByRole('button', { name: 'Nova compra' }).click();
 
   await page.getByRole('button', { name: /CONECTAR CHAVE SK/ }).click();
@@ -213,8 +209,11 @@ try {
   await modal.getByRole('button', { name: 'Links de pagamento', exact: true }).click();
   await modal.getByLabel('Valor em reais').waitFor();
   assert.equal(await modal.getByRole('button', { name: 'Adicionar lojista' }).count(), 0);
+  await modal.getByLabel('Origem do link').selectOption('dashboard');
+  await modal.getByLabel('URL oficial do link').waitFor();
+  await modal.getByRole('button', { name: 'Registrar e verificar link' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Chromium: checkout, modal, autenticação, credenciais, crédito, débito e autenticação simulada, ViaCEP, troca de lojista, autorização, download XLSX, Telegram Monitor, cadastro SaaS, saída e responsividade (1448/768/390/320 px).');
+  console.log('Chromium: checkout, modal, autenticação, credenciais, crédito exclusivo e autenticação simulada, ViaCEP, troca de lojista, autorização, download XLSX, Telegram Monitor, cadastro SaaS, saída e responsividade (1448/768/390/320 px).');
 } finally {
   await browser?.close();
   await app.close();

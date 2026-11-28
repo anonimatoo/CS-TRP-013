@@ -194,36 +194,18 @@ test('API e persistência PostgreSQL local ao longo de todo o fluxo administrati
     assert.ok((await req('/admin/report/test')).text.includes(paid.id));
   });
 
-  await t.test('débito confirmado, à vista, 3DS obrigatório e desafio cancelado', async () => {
-    const debit = () => ({ ...input(version), method: 'debit_card', installments: 1 });
-    assert.equal((await post('/orders', debit())).status, 409);
-    const settings = { publicKey, creditEnabled: true, creditRequires3ds: true, debitEnabled: true,
-      debitRequires3ds: true, debitAuthorizationReference: 'invalid' };
-    assert.equal((await keyAction('cards', settings)).status, 422);
-    const approved = await keyAction('cards', { ...settings, debitAuthorizationReference: 'sandbox-approved-reference' });
-    assert.equal(approved.status, 200);
-    const checkout = (await req('/checkout')).json;
-    assert.equal(checkout.methods.debit_card, true);
-    gatewayVersion = checkout.gatewayVersion;
-    assert.equal((await post('/checkout/3ds', { method: 'debit_card', version, gatewayVersion })).json.token, 'fixture-3ds-token');
+  await t.test('novas vendas aceitam somente crédito e preservam o desafio 3DS', async () => {
     await app.db.query('DELETE FROM cs_trp_013_v2.rate_limits');
-    assert.equal((await post('/orders', { ...debit(), installments: 2 })).status, 422);
-    assert.equal((await post('/orders', { ...debit(), authentication: undefined })).status, 422);
+    const checkout = (await req('/checkout')).json;
+    assert.equal(checkout.methods.debit_card, false);
+    assert.equal((await post('/checkout/3ds', { method: 'debit_card', version, gatewayVersion })).status, 409);
+    assert.equal((await post('/orders', { ...input(version), method: 'debit_card', installments: 1 })).status, 409);
+    assert.equal((await keyAction('cards', { publicKey, creditEnabled: true, creditRequires3ds: true,
+      debitEnabled: true, debitRequires3ds: true, debitAuthorizationReference: 'sandbox-approved-reference' })).status, 422);
     const before = app.remote.calls.length;
-    const canceled = (await post('/orders', { ...debit(), cardToken: undefined, authentication: { status: 'canceled' } })).json;
+    const canceled = (await post('/orders', { ...input(version), cardToken: undefined, authentication: { status: 'canceled' } })).json;
     assert.equal(canceled.status, 'authentication_incomplete');
     assert.equal(app.remote.calls.length, before);
-    const confirmed = (await post('/orders', debit())).json;
-    assert.equal(confirmed.status, 'paid');
-    const sent = app.remote.calls.at(-1).body.payments[0];
-    assert.equal(sent.payment_method, 'debit_card');
-    assert.equal(sent.debit_card.installments, undefined);
-    const { row, events } = (await req('/admin/orders/' + confirmed.id)).json;
-    assert.equal(row.payment_method, 'debit_card');
-    assert.equal(row.authorized_amount, 299999);
-    assert.equal(row.provider_transaction, events[0].provider_id);
-    assert.equal(events[0].authentication_status, 'Y');
-    assert.equal(app.remote.linkPosts, 0);
   });
 
   await t.test('desativação, consulta histórica, desconexão, sessão encerrada e limite de login', async () => {
